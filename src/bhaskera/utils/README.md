@@ -10,12 +10,13 @@ utils/
 │                      # cuda_memory_stats, ThroughputTracker
 ├── gpu_stats.py       # legacy pynvml-only GPU telemetry
 ├── system_stats.py    # full GPU + CPU + disk + network telemetry
-├── throughput.py      # ThroughputTracker (step time, tokens/sec, MFU)
+├── throughput.py      # ThroughputTracker (step time, real-token tok/s, padding share)
 └── loggers/
     ├── __init__.py        # build_logger factory + _normalize_trackers
     ├── base.py            # BaseLogger interface
     ├── multi_logger.py    # MultiLogger fan-out wrapper
-    ├── mlflow_logger.py   # push-based MLflow logger
+    ├── mlflow_logger.py   # push-based MLflow logger (run config, metrics, training-log artifact)
+    ├── mlflow_store.py    # default SQLite store, shared with bhaskera-dashboard
     └── wandb_logger.py    # Weights & Biases logger
 ```
 
@@ -71,49 +72,17 @@ Both paths share the same lazy-init pattern: `_init_nvml()` runs `pynvml.nvmlIni
 
 ## `throughput.py` — `ThroughputTracker`
 
-Lightweight tracker called once per optimizer step. Emits:
+Called once per optimizer step with counts **summed over all ranks** (the loop all-reduces `[real tokens, padded positions, samples]` — one tiny collective per step). Emits:
 
-```python
-{
-    "throughput/step_time_s":             0.412,
-    "throughput/step_time_ema_s":         0.418,
-    "throughput/tokens_per_sec":          19880.0,
-    "throughput/tokens_per_sec_per_gpu":  2485.0,
-    "throughput/samples_per_sec":         9.7,
-    "throughput/mfu_pct":                 41.2,
-    "throughput/total_steps":             137.0,
-}
-```
+| Key | Meaning |
+|---|---|
+| `throughput/step_time_s`, `step_time_ema_s` | wall time of the step (data loading, forward, backward, gradient reduction, optimizer); mean over the last `throughput_window` steps after `throughput_warmup` |
+| `throughput/tokens_per_sec_global` (+ `_ema`) | **real** tokens/s over all GPUs — padding excluded, prompt tokens included |
+| `throughput/tokens_per_sec_per_gpu` | the same divided by the number of GPUs |
+| `throughput/padding_pct` | share of tensor positions that were padding |
+| `throughput/samples_per_sec_global` | rows/s over all GPUs |
 
-### Constructor
-
-```python
-ThroughputTracker(
-    *,
-    params_for_flops: int,
-    world_size: int,
-    peak_flops_per_gpu: float = 312e12,  # A100 bf16
-    window: int = 50,
-    warmup_steps: int = 5,
-)
-```
-
-### MFU calculation
-
-```
-flops_per_token ≈ 6 * params      # forward 1× + backward 2×
-mfu_pct = 100 * (flops_per_token * tokens_in_step / dt / world_size) / peak_flops_per_gpu
-```
-
-The `seq² · d` attention term is deliberately ignored — it adds under 5% at typical `seq_len` and keeps the estimate stable across configs.
-
-For LoRA, `params_for_flops` should be the **full** model parameter count, not the trainable count — the dominant FLOP path is still through the frozen base weights (the LoRA update is multiplied into the base path during forward + backward). The training loop sets this correctly.
-
-### Behaviour
-
-- The first `warmup_steps` step times are dropped from the EMA — they include compile/cache warmup that would otherwise drag the moving average down.
-- Throughput uses the smoothed `step_time_ema_s` rather than the raw delta so the panel doesn't jitter.
-- The first `step()` call has no `last_t`, returns only `total_steps`, and sets up the clock.
+MFU is not reported: it rests on a FLOP-counting convention and an assumed hardware peak, while tok/s is measured directly. Unit tests: `tests/test_throughput.py`.
 
 ## Loggers
 
@@ -139,7 +108,7 @@ Lazy-imports `wandb` so the dependency stays optional. On init: `wandb.init(proj
 
 ### `MLflowLogger` (`loggers/mlflow_logger.py`)
 
-Push-based design — on a SLURM cluster the GPU node isn't directly reachable, so a pull-based exporter wouldn't work. The training process pushes metrics to a file-backed MLflow store under `$HOME/mlflow-runs` (or `cfg.logging.mlflow_tracking_uri` when set). Login nodes that share `$HOME` with compute nodes can run the MLflow UI (started via `bhaskera-dashboard`) and read live data without any network plumbing.
+Push-based design — on a SLURM cluster the GPU node isn't directly reachable, so a pull-based exporter wouldn't work. The training process pushes metrics to a SQLite MLflow store under `$HOME/mlflow-runs` (`mlflow.db` + `artifacts/`) (or `cfg.logging.mlflow_tracking_uri` when set). Login nodes that share `$HOME` with compute nodes can run the MLflow UI (started via `bhaskera-dashboard`) and read live data without any network plumbing. Each run records its flattened config as params, tags (host, SLURM job, world size), every metric, and the readable training log as an artifact; writes go through `MlflowClient.log_batch`. MLflow ≥ 3 is required (its old file store is refused unless configured explicitly).
 
 ### `build_logger(cfg, *, rank, world_size)` (`loggers/__init__.py`)
 
@@ -159,7 +128,7 @@ Each child constructor is wrapped in `try/except` so an init failure (missing ex
 - GPU per-device: `gpu/<idx>/util_pct`, `gpu/<idx>/mem_mib`, `gpu/<idx>/temp_c`, `gpu/<idx>/power_w`, `gpu/<idx>/pcie_tx_kib_s`, `gpu/<idx>/nvlink_rx_kib_s`, `gpu/<idx>/throttle/<reason>`, etc.
 - CPU / host: `cpu/system_pct`, `cpu/process_pct`, `mem/used_mib`, `mem/available_mib`, `disk/read_b_s`, `net/rx_b_s`, etc.
 - CUDA memory: `cuda/allocated_mib`, `cuda/reserved_mib`, `cuda/max_allocated_mib`.
-- Throughput: `throughput/step_time_s`, `throughput/tokens_per_sec`, `throughput/mfu_pct`.
+- Throughput: `throughput/step_time_s`, `throughput/tokens_per_sec_global`, `throughput/tokens_per_sec_per_gpu`, `throughput/padding_pct`.
 - Model: `model/total_params`, `model/trainable_params`, `model/world_size`.
 - MoE: `expert/load_max`, `expert/load_min`, `expert/load_std`, `expert/imbalance_ratio`.
 

@@ -1,0 +1,19 @@
+# pip install pre-commit && pre-commit install   — runs the same checks as CI before each commit
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.14.0
+    hooks:
+      - id: ruff
+        args: [--select, F]
+        files: ^src/
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-yaml
+        exclude: ^configs/legacy/
+      - id: check-added-large-files
+        args: [--maxkb=1024]
+      - id: end-of-file-fixer
+        files: \.(py|md|yaml|yml|toml|sh)$
+      - id: trailing-whitespace
+        files: \.(py|md|yaml|yml|toml|sh)$

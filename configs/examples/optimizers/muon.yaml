@@ -1,0 +1,19 @@
+# Muon for hidden matrices + AdamW for the rest; same lr / weight decay as AdamW.
+plugins:
+  optimizers: ["bhaskera.plugins.optimizers.muon"]
+model:
+  name: Qwen/Qwen2.5-0.5B-Instruct
+data:
+  name: local
+  format: chatml
+  train_path: examples/data/chat.jsonl
+  pack_sequences: true
+training:
+  batch_size: 1
+  grad_accum: 1
+  lr: 1.0e-5
+  weight_decay: 0.1
+  max_steps: 100
+  optimizer:
+    backend: plugin
+    name: muon

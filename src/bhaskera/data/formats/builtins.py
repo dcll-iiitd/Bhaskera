@@ -185,87 +185,38 @@ def render_sharegpt(row: dict, tokenizer: Any, options: dict) -> list[dict]:
 
     return messages
 
-def _manual_chatml_tokenize(tokenizer: Any, messages: List[dict]) -> tuple[list[int], list[int]]:
-    """Fallback manual ChatML tokenisation with exact sequence alignment/labels."""
-    input_ids = []
-    labels = []
-    for m in messages:
-        role = m.get("role", "user")
-        content = m.get("content", "")
+def template_assistant_labels(tokenizer: Any, messages: List[dict]) -> tuple[list[int], list[int]] | None:
+    """
+    Assistant-only labels for ANY chat template, without `{% generation %}`.
 
-        role_str = f"<|im_start|>{role}\n"
-        role_ids = tokenizer.encode(role_str, add_special_tokens=False)
+    HF's ``return_assistant_tokens_mask`` only works for templates that wrap
+    assistant turns in ``{% generation %}`` — most templates (Qwen1.5/2,
+    Llama-3, Mistral, ...) do not, and HF then returns an all-zero mask
+    (with only a warning). Treating that as "no assistant content" dropped
+    every row of such datasets.
 
-        content_str = f"{content}<|im_end|>\n"
-        content_ids = tokenizer.encode(content_str, add_special_tokens=False)
-
-        input_ids.extend(role_ids + content_ids)
-        if role == "assistant":
-            labels.extend([-100] * len(role_ids) + content_ids)
-        else:
-            labels.extend([-100] * (len(role_ids) + len(content_ids)))
-
-    return input_ids, labels
-
-def _apply_chat_template_safe(tokenizer: Any, messages: List[dict]) -> str:
-    has_template = (
-        hasattr(tokenizer, "apply_chat_template")
-        and getattr(tokenizer, "chat_template", None)
-    )
-    if not has_template:
-        return _manual_chatml(messages)
-    return tokenizer.apply_chat_template(
-        messages,
-        tokenize=False,
-        add_generation_prompt=False,
-    )
-
-
-@register_format("chatml")
-def render_chatml(row: dict, tokenizer: Any, options: dict) -> list[dict]:
-    messages_field = options.get("messages_field", "messages")
-    messages = _to_list(row.get(messages_field, []))
-    return [_to_dict(m) for m in messages]
-
-
-@register_format("alpaca")
-def render_alpaca(row: dict, tokenizer: Any, options: dict) -> list[dict]:
-    instruction = str(row.get("instruction", "") or "")
-    inp         = str(row.get("input", "") or "")
-    output      = str(row.get("output", "") or "")
-
-    user_turn = instruction if not inp else f"{instruction}\n\n{inp}"
-
-    # Render Alpaca directly to messages so the trainer masks instruction tokens natively.
-    return [
-        {"role": "user", "content": user_turn},
-        {"role": "assistant", "content": output},
-    ]
-
-
-_SHAREGPT_ROLE_MAP = {
-    "human":     "user",
-    "user":      "user",
-    "gpt":       "assistant",
-    "assistant": "assistant",
-    "chatgpt":   "assistant",
-    "bard":      "assistant",
-    "system":    "system",
-    "tool":      "tool",
-    "function":  "tool",
-}
-
-@register_format("sharegpt")
-def render_sharegpt(row: dict, tokenizer: Any, options: dict) -> list[dict]:
-    field    = options.get("conversations_field", "conversations")
-    role_map = {**_SHAREGPT_ROLE_MAP, **(options.get("role_map") or {})}
-
-    convs = _to_list(row.get(field, []))
-    messages = []
-    for c in convs:
-        c = _to_dict(c)
-        sender = str(c.get("from", "user")).lower()
-        role = role_map.get(sender, "user")
-        messages.append({"role": role, "content": c.get("value", "") or ""})
-
-    return messages
+    Instead: render the conversation once, then for each assistant turn
+    render the prefix up to that turn (with the generation prompt) and the
+    prefix including it; the tokens between the two are that turn's
+    completion. Valid whenever the template is prefix-consistent, which is
+    verified token-by-token; returns None otherwise so the caller can fall
+    back to manual ChatML.
+    """
+    ids = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=False)
+    if isinstance(ids, dict):
+        ids = ids["input_ids"]
+    ids = list(ids)
+    labels = [-100] * len(ids)
+    any_label = False
+    for i, m in enumerate(messages):
+        if m.get("role") != "assistant":
+            continue
+        start = tokenizer.apply_chat_template(messages[:i], tokenize=True, add_generation_prompt=True)
+        end = tokenizer.apply_chat_template(messages[: i + 1], tokenize=True, add_generation_prompt=False)
+        start = list(start["input_ids"] if isinstance(start, dict) else start)
+        end = list(end["input_ids"] if isinstance(end, dict) else end)
+        if ids[: len(start)] != start or ids[: len(end)] != end or len(end) <= len(start):
+            return None
+        labels[len(start): len(end)] = ids[len(start): len(end)]
+        any_label = True
+    return (ids, labels) if any_label else None

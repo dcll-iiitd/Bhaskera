@@ -1,325 +1,147 @@
 """
-bhaskera-infer — command-line inference entry point (v2).
+bhaskera-infer — generate with vLLM (preferred) or plain HF generate (fallback).
 
-Changes vs v1:
-  - Tokens/second reported after every generation
-  - Token count measured from actual output ids (not char count)
-  - Thinking models: <think> block stripped from terminal output by default
-    (--show-thinking to display it; raw text is always saved if --output-file)
-  - TurboQuant stats line always shown when cache is active
-  - Cleaner separator / stats block
+    bhaskera-infer --config configs/examples/inference.yaml --prompt "Explain attention."
+    bhaskera-infer --model ./export/my-model --prompt-file prompts.txt --tp 2
+    bhaskera-infer --config configs/examples/inference.yaml --backend hf --prompt "..."
 
-Examples
---------
-    # Standard generation
-    bhaskera-infer --config configs/inference_turboquant.yaml \\
-                   --prompt "Explain attention mechanisms."
-
-    # Param2 Thinking model (strips <think> by default)
-    bhaskera-infer --config configs/inference_param2.yaml \\
-                   --prompt "What is 17 × 23?"
-
-    # Show the chain-of-thought
-    bhaskera-infer --config configs/inference_param2.yaml \\
-                   --prompt "What is 17 × 23?" --show-thinking
-
-    # Benchmark throughput
-    bhaskera-infer --config configs/inference_turboquant.yaml \\
-                   --prompt-file prompts.txt --max-new-tokens 256
+Works on any HF model id or local directory, including ``bhaskera-export``
+output. Throughput reported is completion tokens / wall time of the
+generate call (all prompts are submitted together).
 """
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import sys
 import time
 from pathlib import Path
 from typing import List, Optional
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(name)s — %(message)s",
-    datefmt="%H:%M:%S",
-)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s — %(message)s",
+                    datefmt="%H:%M:%S")
 logger = logging.getLogger("bhaskera.infer")
+SEP = "─" * 72
 
-
-# ---------------------------------------------------------------------------
-# Argument parser
-# ---------------------------------------------------------------------------
 
 def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
-        prog="bhaskera-infer",
-        description="Bhaskera LLM inference engine CLI",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
-    )
+    p = argparse.ArgumentParser(prog="bhaskera-infer", description="Bhaskera inference CLI",
+                                formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    p.add_argument("--config", default=None, help="YAML config (model: + inference:)")
+    p.add_argument("--model", default=None, help="HF model id or local dir (overrides config)")
+    p.add_argument("--backend", default=None, choices=["auto", "vllm", "hf"])
+    p.add_argument("--device", default=None, help="HF backend device: auto | cuda:N | cpu | mps")
+    p.add_argument("--tp", type=int, default=None, help="vLLM tensor_parallel_size")
+    p.add_argument("--trust-remote-code", action="store_true")
 
-    # Config / model
-    p.add_argument("--config",  default=None,   help="Path to Bhaskera YAML config")
-    p.add_argument("--model",   default=None,   help="HuggingFace model id (overrides config)")
-    p.add_argument("--device",  default="auto", help="Device: auto | cuda | cpu | mps")
-
-    # Input
     inp = p.add_mutually_exclusive_group(required=True)
-    inp.add_argument("--prompt",      default=None, help="Single prompt string")
+    inp.add_argument("--prompt", default=None)
     inp.add_argument("--prompt-file", default=None, metavar="FILE",
-                     help="File with one prompt per line")
+                     help="one prompt per line, or a .jsonl of {\"messages\": [...]} / {\"prompt\": ...}")
 
-    # Generation
-    p.add_argument("--max-new-tokens", type=int,   default=None)
-    p.add_argument("--temperature",    type=float, default=None)
-    p.add_argument("--top-p",          type=float, default=None)
-    p.add_argument("--top-k",          type=int,   default=None)
-    p.add_argument("--no-sample",      action="store_true",
-                   help="Greedy decoding (overrides do_sample=true in config)")
-
-    # KV cache
-    p.add_argument("--kv-cache", default=None, choices=["static", "turboquant", "none"])
-    p.add_argument("--key-bits",          type=int, default=None)
-    p.add_argument("--value-bits",        type=int, default=None)
-    p.add_argument("--residual-window",   type=int, default=None)
-
-    # Speculative decoding
-    p.add_argument("--speculative",    action="store_true")
-    p.add_argument("--draft-model",    default=None)
-    p.add_argument("--num-draft-tokens", type=int, default=None)
-
-    # Thinking model
-    p.add_argument("--show-thinking",  action="store_true",
-                   help="Print <think> reasoning block (Param2 / thinking models)")
-    p.add_argument("--system-prompt",  default="You are a helpful assistant.",
-                   help="System prompt injected for chat-template models")
-
-    # Output
+    p.add_argument("--max-new-tokens", type=int, default=None)
+    p.add_argument("--temperature", type=float, default=None)
+    p.add_argument("--top-p", type=float, default=None)
+    p.add_argument("--top-k", type=int, default=None)
+    p.add_argument("--greedy", "--no-sample", dest="greedy", action="store_true")
+    p.add_argument("--seed", type=int, default=None)
+    p.add_argument("--system-prompt", default=None)
+    p.add_argument("--no-chat-template", action="store_true",
+                   help="send prompts as raw text instead of a chat turn")
+    p.add_argument("--show-reasoning", "--show-thinking", dest="show_reasoning",
+                   action="store_true", help="print the think block when the model emits one")
     p.add_argument("--output-file", default=None, metavar="FILE",
-                   help="Write full raw output to file (one response per line)")
-    p.add_argument("--return-full",    action="store_true",
-                   help="Include the prompt in the output")
-    p.add_argument("--torch-compile",  action="store_true")
-    p.add_argument("--verbose", "-v",  action="store_true")
-
+                   help="write one JSON object per completion (text, reasoning, token counts)")
+    p.add_argument("--verbose", "-v", action="store_true")
     return p
 
 
-# ---------------------------------------------------------------------------
-# Config assembly
-# ---------------------------------------------------------------------------
-
 def _build_config(args: argparse.Namespace):
-    from bhaskera.config import (
-        Config, InferenceConfig, TurboQuantConfig, SpeculativeConfig,
-    )
-    if args.config:
-        from bhaskera.config import load_config
-        cfg = load_config(args.config)
-    else:
-        cfg = Config()
+    from bhaskera.config import Config, load_config
 
+    cfg = load_config(args.config) if args.config else Config()
     if args.model:
         cfg.model.name = args.model
+    if args.trust_remote_code:
+        cfg.model.trust_remote_code = True
+    i = cfg.inference
+    if args.backend:
+        i.backend = args.backend
     if args.device:
-        cfg.inference.device = args.device
-
-    infer = cfg.inference
-    if args.max_new_tokens is not None: infer.max_new_tokens = args.max_new_tokens
-    if args.temperature   is not None: infer.temperature    = args.temperature
-    if args.top_p         is not None: infer.top_p          = args.top_p
-    if args.top_k         is not None: infer.top_k          = args.top_k
-    if args.no_sample:                 infer.do_sample       = False
-    if args.torch_compile:             infer.torch_compile   = True
-    if args.kv_cache:                  infer.kv_cache        = args.kv_cache
-
-    if infer.kv_cache == "turboquant":
-        if args.key_bits        is not None: infer.turboquant.key_bits        = args.key_bits
-        if args.value_bits      is not None: infer.turboquant.value_bits      = args.value_bits
-        if args.residual_window is not None: infer.turboquant.residual_window = args.residual_window
-        infer.turboquant.enabled = True
-
-    if args.speculative:
-        infer.speculative.enabled = True
-    if args.draft_model:
-        infer.speculative.draft_model_name = args.draft_model
-        infer.speculative.enabled = True
-    if args.num_draft_tokens is not None:
-        infer.speculative.num_draft_tokens = args.num_draft_tokens
-
+        i.device = args.device
+    if args.tp:
+        i.vllm.tensor_parallel_size = args.tp
+    for attr in ("max_new_tokens", "temperature", "top_p", "top_k", "seed", "system_prompt"):
+        if getattr(args, attr) is not None:
+            setattr(i, attr, getattr(args, attr))
+    if args.greedy:
+        i.do_sample = False
+    if args.no_chat_template:
+        i.chat_template = False
     return cfg
 
 
-# ---------------------------------------------------------------------------
-# Token counting helper
-# ---------------------------------------------------------------------------
-
-def _count_output_tokens(text: str, tokenizer=None) -> int:
-    """
-    Count output tokens.
-    Uses the tokenizer when available (exact); falls back to word-count
-    heuristic (rough but doesn't require tokenizer access).
-    """
-    if tokenizer is not None:
-        try:
-            return len(tokenizer.encode(text, add_special_tokens=False))
-        except Exception:
-            pass
-    # Heuristic: ~0.75 tokens per word for English, ~1.3 for code/mixed
-    words = len(text.split())
-    return max(1, int(words * 0.9))
-
-
-# ---------------------------------------------------------------------------
-# Output rendering
-# ---------------------------------------------------------------------------
-
-SEP = "─" * 72
-
-def _render_output(
-    idx: int,
-    total: int,
-    prompt: str,
-    output_text: str,
-    is_thinking_model: bool,
-    show_thinking: bool,
-) -> str:
-    """Format one output for terminal display."""
-    lines = []
-    if total > 1:
-        lines.append(f"\n{SEP}")
-        lines.append(f"[{idx + 1}/{total}] Prompt: {prompt[:80]}{'…' if len(prompt) > 80 else ''}")
-        lines.append(SEP)
-
-    if is_thinking_model and not show_thinking:
-        # Strip <think>...</think> for clean terminal output
-        import re
-        clean = re.sub(r"<think>.*?</think>", "", output_text, flags=re.DOTALL).strip()
-        # Also strip any leftover tool_call blocks
-        clean = re.sub(r"<tool_call>.*?</tool_call>", "", clean, flags=re.DOTALL).strip()
-        lines.append(clean)
+def _load_prompts(args, parser) -> List:
+    if args.prompt is not None:
+        return [args.prompt]
+    path = Path(args.prompt_file)
+    if not path.exists():
+        parser.error(f"prompt file not found: {path}")
+    if path.suffix == ".jsonl":
+        prompts = []
+        for line in path.read_text().splitlines():
+            if line.strip():
+                row = json.loads(line)
+                prompts.append(row["messages"] if "messages" in row else row["prompt"])
     else:
-        lines.append(output_text)
+        prompts = [ln for ln in path.read_text().splitlines() if ln.strip()]
+    if not prompts:
+        parser.error(f"no prompts in {path}")
+    return prompts
 
-    return "\n".join(lines)
 
-
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
-
-def main(argv: List[str] = None) -> None:
+def main(argv: Optional[List[str]] = None) -> None:
     parser = _build_parser()
-    args   = parser.parse_args(argv)
-
+    args = parser.parse_args(argv)
     if args.verbose:
         logging.getLogger().setLevel(logging.DEBUG)
-
-    # ── Prompts ──────────────────────────────────────────────────────
-    if args.prompt:
-        prompts = [args.prompt]
-    else:
-        path = Path(args.prompt_file)
-        if not path.exists():
-            parser.error(f"Prompt file not found: {args.prompt_file}")
-        with open(path) as f:
-            prompts = [line.rstrip("\n") for line in f if line.strip()]
-        if not prompts:
-            parser.error(f"No prompts found in {args.prompt_file}")
-        logger.info(f"Loaded {len(prompts)} prompts from {args.prompt_file}")
-
-    # ── Config ───────────────────────────────────────────────────────
+    prompts = _load_prompts(args, parser)
     cfg = _build_config(args)
 
-    # ── Engine ───────────────────────────────────────────────────────
     from bhaskera.inference import InferenceEngine
-    engine = InferenceEngine(cfg)
-    engine.load()
 
-    # ── Log active settings ───────────────────────────────────────────
-    infer = cfg.inference
-    logger.info(
-        f"Settings: kv_cache={infer.kv_cache!r} "
-        f"temperature={infer.temperature} top_p={infer.top_p} "
-        f"max_new_tokens={infer.max_new_tokens} "
-        f"speculative={infer.speculative.enabled}"
-    )
-    if infer.kv_cache == "turboquant":
-        logger.info(
-            f"TurboQuant: K{infer.turboquant.key_bits}/V{infer.turboquant.value_bits} bits, "
-            f"residual_window={infer.turboquant.residual_window}, "
-            f"protected_layers={infer.turboquant.protected_layers}"
-        )
+    engine = InferenceEngine(cfg).load()
+    logger.info(f"{engine!r} | {len(prompts)} prompt(s)")
 
-    is_thinking = getattr(engine._backend, "_is_thinking", False) if engine._loaded else False
-
-    # Try to get tokenizer for accurate token counting
-    _tokenizer = None
-    try:
-        _tokenizer = getattr(engine._backend, "_tok", None)
-    except Exception:
-        pass
-
-    # ── Generate ─────────────────────────────────────────────────────
     t0 = time.perf_counter()
+    gens = engine.generate(prompts)
+    dt = time.perf_counter() - t0
 
-    outputs = engine.generate(
-        prompts,
-        max_new_tokens = args.max_new_tokens or infer.max_new_tokens,
-        temperature    = args.temperature or infer.temperature,
-        top_p          = args.top_p or infer.top_p,
-        top_k          = args.top_k or infer.top_k,
-        do_sample      = not args.no_sample and infer.do_sample,
-        return_full_text = args.return_full,
-    )
+    for k, (p, g) in enumerate(zip(prompts, gens)):
+        if len(prompts) > 1:
+            shown = p if isinstance(p, str) else p[-1].get("content", "")
+            print(f"\n{SEP}\n[{k + 1}/{len(prompts)}] {shown[:80]}{'…' if len(shown) > 80 else ''}\n{SEP}")
+        if g.reasoning and args.show_reasoning:
+            print(f"<reasoning>\n{g.reasoning}\n</reasoning>\n")
+        print(g.text if (g.text or not g.reasoning) else "(no answer — generation ended inside the reasoning block)")
 
-    elapsed = time.perf_counter() - t0
+    n_out = sum(g.completion_tokens for g in gens)
+    n_in = sum(g.prompt_tokens for g in gens)
+    print(f"\n{SEP}\nbackend={engine.backend_name} | {len(gens)} completion(s) | prompt {n_in} tok | "
+          f"completion {n_out} tok | {dt:.2f}s | \033[1;32m{n_out / dt if dt > 0 else 0:.1f} tok/s\033[0m")
+    if any(g.reasoning for g in gens) and not args.show_reasoning:
+        print("(reasoning hidden — --show-reasoning to print it)")
 
-    # ── Count tokens ──────────────────────────────────────────────────
-    total_output_tokens = sum(_count_output_tokens(o, _tokenizer) for o in outputs)
-    tokens_per_second   = total_output_tokens / elapsed if elapsed > 0 else 0.0
-
-    # ── Print results ──────────────────────────────────────────────────
-    raw_outputs = []
-    for i, (prompt, output) in enumerate(zip(prompts, outputs)):
-        rendered = _render_output(
-            i, len(prompts), prompt, output,
-            is_thinking_model=is_thinking,
-            show_thinking=args.show_thinking,
-        )
-        print(rendered)
-        raw_outputs.append(output)
-
-    # ── Stats block ────────────────────────────────────────────────────
-    print(f"\n{SEP}")
-    print(
-        f"Generated {len(prompts)} response(s) | "
-        f"{total_output_tokens} tokens | "
-        f"{elapsed:.2f}s | "
-        f"\033[1;32m{tokens_per_second:.1f} tok/s\033[0m"
-    )
-
-    # KV cache stats (TurboQuant)
-    stats = engine.kv_cache_stats()
-    if stats and stats.get("compression_ratio", 0) > 0:
-        print(
-            f"TurboQuant KV cache: {stats['tq_mb']:.1f} MB "
-            f"(bf16 baseline: {stats['bf16_mb']:.1f} MB, "
-            f"ratio: {stats['compression_ratio']:.1f}×)"
-        )
-    elif infer.kv_cache == "turboquant":
-        # Cache exists but was bypassed (e.g. Param2) — still note it
-        print(f"TurboQuant: active (model uses internal cache)")
-
-    # Thinking model note
-    if is_thinking and not args.show_thinking:
-        print("(Thinking/reasoning block hidden — use --show-thinking to display)")
-
-    # ── Optional file output ───────────────────────────────────────────
     if args.output_file:
-        out_path = Path(args.output_file)
-        with open(out_path, "w") as f:
-            for raw in raw_outputs:
-                f.write(raw.replace("\n", "\\n") + "\n")
-        logger.info(f"Raw outputs written to {out_path}")
+        with open(args.output_file, "w") as f:
+            for g in gens:
+                f.write(json.dumps({"text": g.text, "reasoning": g.reasoning, "raw": g.raw,
+                                    "prompt_tokens": g.prompt_tokens,
+                                    "completion_tokens": g.completion_tokens,
+                                    "finish_reason": g.finish_reason}) + "\n")
+        logger.info(f"wrote {args.output_file}")
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

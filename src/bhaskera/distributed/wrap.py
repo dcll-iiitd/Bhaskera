@@ -38,9 +38,8 @@ def _wait_for_dist(timeout_s: int = 120) -> None:
         if time.monotonic() > deadline:
             raise RuntimeError(
                 f"torch.distributed was not initialized within {timeout_s}s. "
-                "Check Ray cluster health and NCCL configuration. "
-                "If using SLURM, verify NCCL_TIMEOUT and TORCH_DISTRIBUTED_TIMEOUT "
-                "are set in scripts/submit.sh."
+                "Check Ray cluster health and inter-node connectivity "
+                "(rerun with NCCL_DEBUG=INFO to see which transport NCCL picks)."
             )
         time.sleep(1)
     logger.debug("torch.distributed initialized ✓")
@@ -51,7 +50,7 @@ def _verify_all_ranks_live(rank: int, world_size: int, device: torch.device) -> 
     All-reduce a probe tensor across all ranks.
 
     If any rank is missing (crashed or not yet started), the all-reduce
-    will either hang (caught by NCCL_TIMEOUT) or return an incorrect sum,
+    will either hang (until the process-group timeout) or return an incorrect sum,
     causing a fast, visible failure rather than a silent hang.
 
     Must be called immediately after _wait_for_dist() and before any

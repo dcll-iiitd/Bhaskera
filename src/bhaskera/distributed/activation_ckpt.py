@@ -3,9 +3,16 @@ bhaskera.distributed.activation_ckpt
 ====================================
 Activation checkpointing wrappers, FSDP2-composable with legacy fallback.
 
-Strategy:
-    * MoE: checkpoint each expert module individually
-    * Dense: checkpoint each decoder layer
+Strategy: checkpoint each decoder layer — dense and MoE alike.
+
+    MoE used to checkpoint every expert module individually.  That made
+    thousands of tiny checkpoint regions (64 experts x N layers), each with
+    its own saved-tensor bookkeeping, while attention — the activation-
+    heaviest part of the layer — was not checkpointed at all.  Per-layer
+    checkpointing recomputes the whole layer once in backward, which with
+    fused (grouped-GEMM) experts is a handful of large kernels.  Per-expert
+    checkpointing is kept only as the fallback when no decoder layer class
+    is known.
 """
 from __future__ import annotations
 
@@ -47,14 +54,6 @@ def apply_activation_checkpointing(
 
 
 def _apply_composable(model, profile, decoder_cls, composable_checkpoint):
-    if profile.is_moe and profile.expert_modules:
-        for expert in profile.expert_modules:
-            composable_checkpoint(expert)
-        logger.info(
-            f"AC (composable): applied to {len(profile.expert_modules)} expert modules"
-        )
-        return
-
     if decoder_cls is not None:
         count = 0
         for module in model.modules():
@@ -64,18 +63,26 @@ def _apply_composable(model, profile, decoder_cls, composable_checkpoint):
         logger.info(f"AC (composable): applied to {count} {decoder_cls.__name__} layers")
         return
 
+    if profile.is_moe and profile.expert_modules:
+        for expert in profile.expert_modules:
+            composable_checkpoint(expert)
+        logger.info(
+            f"AC (composable): applied to {len(profile.expert_modules)} expert modules"
+        )
+        return
+
     logger.warning("AC: no target modules found — skipping")
 
 
 def _apply_legacy(model, profile, decoder_cls, apply_fn, checkpoint_wrapper, CheckpointImpl):
     wrapper_fn = partial(checkpoint_wrapper, checkpoint_impl=CheckpointImpl.NO_REENTRANT)
 
-    if profile.is_moe and profile.expert_module_cls:
-        check_fn = lambda m: isinstance(m, profile.expert_module_cls)
-        label = profile.expert_module_cls.__name__
-    elif decoder_cls is not None:
+    if decoder_cls is not None:
         check_fn = lambda m: isinstance(m, decoder_cls)
         label = decoder_cls.__name__
+    elif profile.is_moe and profile.expert_modules:
+        check_fn = lambda m: isinstance(m, profile.expert_module_cls)
+        label = profile.expert_module_cls.__name__
     else:
         logger.warning("AC (legacy): no target classes — skipping")
         return

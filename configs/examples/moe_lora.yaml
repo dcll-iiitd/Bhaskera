@@ -1,0 +1,15 @@
+# LoRA on a Mixture-of-Experts model (grouped-GEMM experts, frozen routers).
+model:
+  name: allenai/OLMoE-1B-7B-0924          # remote-code MoE models also need trust_remote_code: true
+data:
+  name: local
+  format: chatml
+  train_path: examples/data/chat.jsonl
+  pack_sequences: true
+lora:
+  enabled: true
+training:
+  batch_size: 1
+  grad_accum: 1
+  lr: 2.0e-4
+  max_steps: 100

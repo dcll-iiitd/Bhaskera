@@ -1,0 +1,18 @@
+# Fine-tuning with validation metrics and an ARC-Easy benchmark during training.
+model:
+  name: Qwen/Qwen2.5-0.5B-Instruct
+data:
+  name: local
+  format: chatml
+  train_path: examples/data/chat.jsonl
+  val_path: examples/data/chat.jsonl      # use a held-out file
+  pack_sequences: true
+evaluation:
+  enabled: true
+  validation: {every_n_steps: 50, metrics: [loss, perplexity, token_accuracy]}
+  benchmarks: {every_n_steps: 100, tasks: [arc_easy]}
+training:
+  batch_size: 1
+  grad_accum: 1
+  lr: 1.0e-5
+  max_steps: 100

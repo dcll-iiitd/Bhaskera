@@ -71,7 +71,7 @@ class DashboardConfig:
     """
     store:      str  = _DEFAULT_STORE
     port:       int  = _DEFAULT_PORT
-    host:       str  = "0.0.0.0"
+    host:       str  = "127.0.0.1"   # reach it through the printed ssh tunnel; --host 0.0.0.0 exposes it
     login_node: str  = ""      # e.g. login08.cluster.example.edu
     user:       str  = ""      # remote SSH user, if different from $USER
 
@@ -112,10 +112,16 @@ def _clear_pid() -> None:
 
 
 def _pid_alive(pid: int) -> bool:
+    """True only if ``pid`` is alive AND is the MLflow UI this tool started (same user,
+    `mlflow` in its command line). A stale PID file whose number was reused by an
+    unrelated process must never lead to killing that process."""
     try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
+        import psutil
+        proc = psutil.Process(pid)
+        if proc.username() != psutil.Process().username():
+            return False
+        return "mlflow" in " ".join(proc.cmdline())
+    except Exception:
         return False
 
 
@@ -147,13 +153,24 @@ def cmd_start(cfg: DashboardConfig) -> None:
     except OSError as e:
         _die(f"Cannot create MLflow store directory {cfg.store!r}: {e}")
 
+    # Same store the training-side MLflowLogger writes to (utils/loggers/mlflow_store.py):
+    # a SQLite database in the store dir, or an existing old-style file store.
+    from bhaskera.utils.loggers.mlflow_store import is_legacy_file_store, resolve
+    legacy = is_legacy_file_store(store_path)
+    uri, artifact_root = resolve(None, store_path)
+    if legacy:
+        print(f"Note: {store_path} is an MLflow file store, which MLflow 3 only reads in "
+              f"maintenance mode. To migrate: mlflow migrate-filestore --help")
+
     # Launch mlflow ui as a detached subprocess
     cmd = [
         "mlflow", "ui",
-        "--backend-store-uri", f"file://{store_path.resolve()}",
+        "--backend-store-uri", uri,
         "--host", cfg.host,
         "--port", str(cfg.port),
     ]
+    if artifact_root:
+        cmd += ["--default-artifact-root", artifact_root]
 
     _LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
     log_fd = open(_LOG_FILE, "a")
@@ -249,7 +266,7 @@ def _print_tunnel(cfg: DashboardConfig, *, verbose: bool = False) -> None:
 
     if verbose:
         print()
-    print(f"  From your laptop:")
+    print("  From your laptop:")
     print(f"    {tunnel_cmd}")
     print(f"    open {local_url}")
     if verbose:
@@ -280,9 +297,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--store",
         default=None,
-        metavar="URI",
-        help=f"MLflow file-store path (default: ~/mlflow-runs). "
-             f"Env override: MLFLOW_TRACKING_URI.",
+        metavar="DIR",
+        help="MLflow store directory (default: ~/mlflow-runs; holds mlflow.db + artifacts/). "
+             "Env override: MLFLOW_TRACKING_URI.",
+    )
+    p.add_argument(
+        "--host",
+        default=None,
+        help="interface to bind (default 127.0.0.1 — reach it via the printed ssh tunnel; "
+             "0.0.0.0 exposes the UI to the whole network)",
     )
     p.add_argument(
         "--port",
@@ -361,6 +384,7 @@ def main() -> None:
     _merge_env(cfg)
 
     if args.store        is not None: cfg.store       = args.store
+    if args.host         is not None: cfg.host        = args.host
     if args.port         is not None: cfg.port        = args.port
     if args.login_node   is not None: cfg.login_node  = args.login_node
     if args.user         is not None: cfg.user        = args.user

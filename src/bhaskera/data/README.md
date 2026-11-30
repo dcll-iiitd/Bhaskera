@@ -14,7 +14,8 @@ data/
 │   ├── ultrachat.py     # HuggingFaceH4/ultrachat_200k
 │   ├── openassistant.py # timdettmers/openassistant-guanaco
 │   ├── redpajama.py     # togethercomputer/RedPajama-Data-1T-Sample
-│   └── local_chat.py    # generic JSONL / JSON / Parquet loader
+│   ├── local_chat.py    # generic JSONL / JSON / Parquet loader (chat / SFT)
+│   └── local_cpt.py     # same file discovery, raw-text corpora for CPT
 └── formats/
     ├── __init__.py      # FORMAT_REGISTRY, @register_format, render_with_format
     └── builtins.py      # chatml, alpaca, sharegpt renderers
@@ -41,6 +42,7 @@ Importing `bhaskera.data.datasets` triggers the decorators for all built-ins. Ad
 | `openassistant` | `timdettmers/openassistant-guanaco`, `train` | `text` | |
 | `redpajama` | `togethercomputer/RedPajama-Data-1T-Sample`, `train` | `text` | |
 | `local` | Local JSONL / JSON / Parquet | `text` (via format renderer) | Accepts file, directory, or glob; train/val split via `train_path`/`val_path` |
+| `local_cpt` | Local JSONL / JSON / Parquet with a `text` column | `text` | For `data.is_cpt: true` |
 
 For `local`, `_resolve_files()` handles three input shapes:
 - a single file → returned as-is
@@ -56,7 +58,7 @@ Stateful Ray Data tokeniser with persistent on-disk cache.
 ### Cache layout
 
 ```
-<cache_dir>/<dataset_name>_<16-char-hash>/
+<cache_dir>/<dataset_name>_<16-char-hash>/        # cache_dir defaults to ~/.cache/bhaskera/tokenized
 ├── part-0.parquet
 ├── part-1.parquet
 ├── ...
@@ -67,11 +69,11 @@ Stateful Ray Data tokeniser with persistent on-disk cache.
 
 ### Cache key
 
-`_cache_version_hash()` builds a SHA-256 over `(model_name | seq_len | dataset_name | format_name | format_options)` and truncates to 16 hex chars. SHA-256 (not Python `hash()`) — stable across processes and machines. Cache keys written by older Bhaskera versions (no format component) still validate when the new code is asked for "no format".
+`_cache_version_hash()` is a SHA-256 over `model_name | seq_len | dataset_name` plus, when set, the format name, format options (sorted JSON), `is_cpt`, `pack_sequences` and `train_on_inputs`, truncated to 16 hex chars — stable across processes and machines (not Python `hash()`), and packed / unpacked / CPT caches never collide.
 
 ### Cache verification
 
-`_verify_cache()` requires all of: `metadata.json` present and parseable; `model_name`, `seq_len`, `dataset_name` match; format matches when the caller supplied one; at least one `.parquet` file exists.
+`_verify_cache()` requires `metadata.json` to be present and parseable, `model_name` / `seq_len` / `dataset_name` / format / `is_cpt` / `pack_sequences` to match, and at least one `.parquet` file.
 
 ### Public functions
 
@@ -81,43 +83,50 @@ Stateful Ray Data tokeniser with persistent on-disk cache.
 
 ### `TokenizerActor`
 
-Loaded once per Ray worker via the `_TokenizerActorFactory` lazy initialiser (so Ray pickles a small stateless factory rather than a live tokenizer). Each call:
+Loaded once per Ray worker via `_TokenizerActorFactory` (Ray pickles a small factory, not a live tokenizer). Rows rendered by a format are message lists; labels are **assistant-only** unless `data.train_on_inputs: true`:
 
-1. Renders the batch through the configured format (if any) or reads `text_col` directly.
-2. Calls `tokenizer(..., max_length=seq_len, truncation=True, padding="max_length", return_tensors="np")`.
-3. Builds `labels = input_ids.copy()` and masks pad positions with `-100`.
-4. Drops empty rows (text was empty or rendered to empty).
-5. If the batch is entirely empty after filtering, returns a single dummy row with all-`-100` labels to keep the pipeline stable.
+1. the chat template's `{% generation %}` assistant mask when the template has one;
+2. otherwise `template_assistant_labels` derives assistant spans from the template itself (so Qwen / Llama-3 / Gemma templates without generation tags work);
+3. otherwise a manual ChatML fallback tokenises the full string once and labels assistant content by character offsets.
 
-`pad_token` is set to `eos_token` when the tokenizer has none — required for Falcon, GPT-2, Llama-2, Param2.
+Three output modes:
+
+| Mode | Flag | Output |
+|---|---|---|
+| Padded SFT | default | one conversation per row, truncated / padded to `seq_len`; `attention_mask` marks real tokens |
+| Packed SFT | `data.pack_sequences: true` | conversations packed into `seq_len` bins (first-fit decreasing), whole conversations only; per-document `position_ids` and `seq_idx` (0 = padding) so training can isolate documents; over-long conversations truncated and dropped if no answer token survives |
+| CPT | `data.is_cpt: true` | token stream (EOS between documents) cut into full `seq_len` chunks, no padding; remainder carried to the next batch |
+
+`pad_token` is set to `eos_token` when the tokenizer has none.
 
 ## Format renderers (`formats/`)
 
-A format renderer maps one raw row to one rendered string ready for tokenisation:
+A format renderer maps one raw row to a list of chat messages; the tokenizer actor then applies the model's chat template and builds assistant-only labels (see above):
 
 ```python
-fn(row: dict, tokenizer, options: dict) -> str
+fn(row: dict, tokenizer, options: dict) -> list[dict]     # [{"role": ..., "content": ...}, ...]
 ```
 
-`register_format(name)` adds the function to `FORMAT_REGISTRY`. `render_with_format(name, row, tokenizer, options)` looks up and calls it. Built-ins are imported lazily by `_ensure_builtins_loaded()` so the registry stays cheap.
+`register_format(name)` adds the function to `FORMAT_REGISTRY`; built-ins load lazily (`_ensure_builtins_loaded()`) so Ray never pickles HF objects.
 
 ### Built-ins (`formats/builtins.py`)
 
-- **`chatml`** — rows with `messages: [{role, content}, ...]`. Calls `tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)` when the tokenizer has a `chat_template`; falls back to manual ChatML (`<|im_start|>role\n...<|im_end|>`) when it doesn't. Portable across Llama-3, Qwen, Mistral, Param2. Options: `messages_field` (default `"messages"`).
-- **`alpaca`** — rows with `instruction`, optional `input`, and `output`. Uses the classic Alpaca prose template; pass `use_chat_template: true` to render as a 2-turn chat instead.
-- **`sharegpt`** — rows with `conversations: [{from, value}, ...]`. Maps `from` values to chat roles via `_SHAREGPT_ROLE_MAP` (overridable through `role_map`). Options: `conversations_field` (default `"conversations"`), `role_map`.
+- **`chatml`** — rows with `messages: [{role, content}, ...]` (option `messages_field`).
+- **`alpaca`** — `instruction`, optional `input`, `output` → one user turn + one assistant turn.
+- **`sharegpt`** — `conversations: [{from, value}, ...]`; `from` mapped to roles via `_SHAREGPT_ROLE_MAP` (override with `role_map`; option `conversations_field`).
 
 ### Adding a custom format
 
 ```python
 from bhaskera.data.formats import register_format
 
-@register_format("my_custom")
+@register_format("qa")
 def render(row, tokenizer, options):
-    return f"### Q: {row['question']}\n### A: {row['answer']}"
+    return [{"role": "user", "content": row["question"]},
+            {"role": "assistant", "content": row["answer"]}]
 ```
 
-Then set `data.format: my_custom` in the YAML config.
+Then set `data.format: qa`.
 
 ## Partitioning
 

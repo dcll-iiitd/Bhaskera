@@ -17,7 +17,6 @@ from bhaskera.config import Config
 from bhaskera.distributed import wrap_model
 from bhaskera.models import build_model
 from bhaskera.trainer import train
-from bhaskera.trainer.eval_lifecycle import DatasetCursor
 from bhaskera.utils import build_logger
 from bhaskera.plugins.loader import load_plugins
 

@@ -7,13 +7,13 @@ prints the config snippet to paste into your training config.
 Usage examples
 --------------
 HF dataset (unchanged):
-    bhaskera-tokenize --config configs/tokenize.yaml
+    bhaskera-tokenize --config configs/examples/sft_hub_dataset.yaml
 
 Local JSONL with ChatML (your case):
-    bhaskera-tokenize --config configs/local_chatml.yaml --split both
+    bhaskera-tokenize --config configs/examples/sft_full.yaml --split both
 
 Override paths from the CLI:
-    bhaskera-tokenize --config configs/local_chatml.yaml \\
+    bhaskera-tokenize --config configs/examples/sft_full.yaml \\
         --train-path /data/train.jsonl --val-path /data/val.jsonl \\
         --format chatml --split both
 
@@ -161,11 +161,9 @@ def main() -> None:
 
     # ── Init Ray ────────────────────────────────────────────────────────
     import ray
-    ray.init(
-        num_cpus=os.cpu_count(),
-        include_dashboard=False,
-        ignore_reinit_error=True,
-    )
+
+    from bhaskera.launcher.ray_utils import start_or_join_ray
+    start_or_join_ray(num_cpus=os.cpu_count())          # private instance unless RAY_ADDRESS is set
     logger.info("Ray initialized for tokenization.")
 
     # Side-effect: populate REGISTRY / RAW_REGISTRY with all builders,
@@ -249,7 +247,7 @@ def _print_result_box(cache_paths: dict[str, str], dataset_name: str, cfg) -> No
         field = field_for_split.get(split, "tokenized_path")
         snippet_lines.append(f"  {field}: \"{path}\"")
 
-    lines += [f"Cache path(s):"]
+    lines += ["Cache path(s):"]
     for split, path in cache_paths.items():
         lines.append(f"  [{split}] {path}")
     lines += ["", "Paste this into your training config:", ""]

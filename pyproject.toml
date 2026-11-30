@@ -4,15 +4,26 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bhaskera"
-version = "2.2.0"
-description = "Ray-native distributed LLM training and inference framework with FSDP2, TurboQuant KV cache, speculative decoding, and integrated Ray Dashboard / Prometheus / Grafana observability"
+version = "3.0.0"
+description = "Distributed fine-tuning for dense and Mixture-of-Experts LLMs in plain PyTorch (FSDP2/DDP, LoRA, grouped-GEMM MoE, padding-free long-context packing) with vLLM serving and weight sync"
 requires-python = ">=3.11"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+keywords = ["llm", "fine-tuning", "fsdp", "mixture-of-experts", "lora", "long-context", "vllm", "ray", "pytorch"]
+classifiers = [
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = [
     "torch>=2.4",
-    "transformers>=4.45,<5.0.0",
+    "transformers>=5.0,<6.0",
     # 'default' extra pulls in dashboard, metrics agent, prometheus_client.
     "ray[train,data,default]>=2.10",
-    "peft>=0.10",
+    "peft>=0.18",
     "pyyaml>=6.0",
     "requests>=2.31",
     "accelerate>=0.20",
@@ -33,14 +44,19 @@ dependencies = [
 
 [project.optional-dependencies]
 wandb     = ["wandb>=0.16"]
-mlflow    = ["mlflow>=2.10"]
+mlflow    = ["mlflow>=3.0"]
 flash     = ["flash-attn>=2.5"]
 dev       = ["pytest>=7", "ruff>=0.4"]
-inference = ["scipy>=1.10"]
+vllm      = ["vllm>=0.24"]   # inference backend + RL rollouts (pins its own torch)
 
 # Convenience meta-extra: install everything needed for the full
 # observability stack (Ray Dashboard already comes with default).
-observability = ["wandb>=0.16", "mlflow>=2.10"]
+observability = ["wandb>=0.16", "mlflow>=3.0"]
+
+[project.urls]
+Repository = "https://github.com/dcll-iiitd/Bhaskera"
+Documentation = "https://github.com/dcll-iiitd/Bhaskera/tree/main/docs"
+Changelog = "https://github.com/dcll-iiitd/Bhaskera/blob/main/CHANGELOG.md"
 
 [project.scripts]
 bhaskera-train    = "bhaskera.launcher.train:main"
@@ -48,6 +64,7 @@ bhaskera-diag     = "bhaskera.launcher.diagnostics:main"
 bhaskera-infer    = "bhaskera.launcher.infer:main"
 bhaskera-tokenize = "bhaskera.launcher.tokenize:main"   # fix #28
 bhaskera-dashboard = "bhaskera.launcher.dashboard:main"
+bhaskera-export   = "bhaskera.launcher.export:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 

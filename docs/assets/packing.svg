@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="330" viewBox="0 0 860 330" role="img" aria-label="Padded batches versus Bhaskera's document-isolated packing"><title>Padded batches versus Bhaskera's document-isolated packing</title>
+<defs><pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line x1="0" y1="0" x2="0" y2="6" stroke="#8b949e" stroke-width="2" opacity="0.45"/></pattern></defs>
+<text x="40" y="30" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" font-weight="700" fill="#8b949e">Padded batch — one conversation per row</text>
+<text x="40" y="208" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" font-weight="700" fill="#8b949e">Bhaskera packing — whole conversations share a row, attention never crosses a boundary</text>
+<rect x="40" y="52" width="198" height="26" rx="5" fill="#3b82f6" opacity="0.9"/>
+<rect x="240" y="52" width="328" height="26" rx="5" fill="url(#hatch)" stroke="#8b949e" stroke-opacity="0.35"/>
+<rect x="40" y="84" width="308" height="26" rx="5" fill="#f59e0b" opacity="0.9"/>
+<rect x="350" y="84" width="218" height="26" rx="5" fill="url(#hatch)" stroke="#8b949e" stroke-opacity="0.35"/>
+<rect x="40" y="116" width="132" height="26" rx="5" fill="#10b981" opacity="0.9"/>
+<rect x="174" y="116" width="394" height="26" rx="5" fill="url(#hatch)" stroke="#8b949e" stroke-opacity="0.35"/>
+<rect x="40" y="148" width="242" height="26" rx="5" fill="#ec4899" opacity="0.9"/>
+<rect x="284" y="148" width="284" height="26" rx="5" fill="url(#hatch)" stroke="#8b949e" stroke-opacity="0.35"/>
+<text x="586" y="110" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#8b949e">hatched = padding:</text>
+<text x="586" y="128" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#8b949e">compute spent on nothing</text>
+<g><rect x="40" y="230" width="306" height="26" rx="5" fill="#f59e0b" opacity="0.9"></rect><animateTransform attributeName="transform" type="translate" values="0,-146;0,-146;0,0;0,0" keyTimes="0;0.12;0.42;1" dur="9s" repeatCount="indefinite" calcMode="spline" keySplines="0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1"/></g>
+<path d="M43,227 q150.0,-12 300,0" fill="none" stroke="#f59e0b" stroke-width="1.8" opacity="0"><animate attributeName="opacity" values="0;0;1;1;0" keyTimes="0;0.48;0.56;0.92;1" dur="9s" repeatCount="indefinite" /></path>
+<g><rect x="348" y="230" width="130" height="26" rx="5" fill="#10b981" opacity="0.9"></rect><animateTransform attributeName="transform" type="translate" values="-308,-114;-308,-114;0,0;0,0" keyTimes="0;0.12;0.42;1" dur="9s" repeatCount="indefinite" calcMode="spline" keySplines="0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1"/></g>
+<path d="M351,227 q62.0,-12 124,0" fill="none" stroke="#10b981" stroke-width="1.8" opacity="0"><animate attributeName="opacity" values="0;0;1;1;0" keyTimes="0;0.48;0.56;0.92;1" dur="9s" repeatCount="indefinite" /></path>
+<g><rect x="480" y="230" width="86" height="26" rx="5" fill="#8b5cf6" opacity="0.9"><animate attributeName="opacity" values="0;0;0.9;0.9" keyTimes="0;0.38;0.48;1" dur="9s" repeatCount="indefinite" /></rect></g>
+<path d="M483,227 q40.0,-12 80,0" fill="none" stroke="#8b5cf6" stroke-width="1.8" opacity="0"><animate attributeName="opacity" values="0;0;1;1;0" keyTimes="0;0.48;0.56;0.92;1" dur="9s" repeatCount="indefinite" /></path>
+<text x="586" y="248" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#8b949e" opacity="0">cu_seqlens = [0, 14, 20, 24]<animate attributeName="opacity" values="0;0;1;1;0" keyTimes="0;0.5;0.6;0.92;1" dur="9s" repeatCount="indefinite" /></text>
+<g><rect x="40" y="266" width="196" height="26" rx="5" fill="#3b82f6" opacity="0.9"></rect><animateTransform attributeName="transform" type="translate" values="0,-214;0,-214;0,0;0,0" keyTimes="0;0.12;0.42;1" dur="9s" repeatCount="indefinite" calcMode="spline" keySplines="0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1"/></g>
+<path d="M43,263 q95.0,-12 190,0" fill="none" stroke="#3b82f6" stroke-width="1.8" opacity="0"><animate attributeName="opacity" values="0;0;1;1;0" keyTimes="0;0.48;0.56;0.92;1" dur="9s" repeatCount="indefinite" /></path>
+<g><rect x="238" y="266" width="240" height="26" rx="5" fill="#ec4899" opacity="0.9"></rect><animateTransform attributeName="transform" type="translate" values="-198,-118;-198,-118;0,0;0,0" keyTimes="0;0.12;0.42;1" dur="9s" repeatCount="indefinite" calcMode="spline" keySplines="0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1"/></g>
+<path d="M241,263 q117.0,-12 234,0" fill="none" stroke="#ec4899" stroke-width="1.8" opacity="0"><animate attributeName="opacity" values="0;0;1;1;0" keyTimes="0;0.48;0.56;0.92;1" dur="9s" repeatCount="indefinite" /></path>
+<g><rect x="480" y="266" width="86" height="26" rx="5" fill="#14b8a6" opacity="0.9"><animate attributeName="opacity" values="0;0;0.9;0.9" keyTimes="0;0.38;0.48;1" dur="9s" repeatCount="indefinite" /></rect></g>
+<path d="M483,263 q40.0,-12 80,0" fill="none" stroke="#14b8a6" stroke-width="1.8" opacity="0"><animate attributeName="opacity" values="0;0;1;1;0" keyTimes="0;0.48;0.56;0.92;1" dur="9s" repeatCount="indefinite" /></path>
+<text x="586" y="284" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#8b949e" opacity="0">cu_seqlens = [0, 9, 20, 24]<animate attributeName="opacity" values="0;0;1;1;0" keyTimes="0;0.5;0.6;0.92;1" dur="9s" repeatCount="indefinite" /></text>
+<text x="40" y="318" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#8b949e" opacity="0">no padding · each document attends only to itself (FlashAttention varlen) · verified at startup: cross-document gradient = 0<animate attributeName="opacity" values="0;0;1;1;0" keyTimes="0;0.58;0.66;0.92;1" dur="9s" repeatCount="indefinite" /></text>
+</svg>

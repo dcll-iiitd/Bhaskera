@@ -1,0 +1,31 @@
+name: Bug report
+description: Something fails or produces wrong results
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, what you got.
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Config
+      description: The YAML you ran (remove secrets and private paths).
+      render: yaml
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log excerpt
+      description: The traceback, or the lines around the failure.
+      render: text
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      description: "GPU model and count, nodes, and `python -c \"import torch, transformers; print(torch.__version__, transformers.__version__)\"`"
+      placeholder: "8x H100 80GB, 1 node, torch 2.14.0+cu130, transformers 5.22.2"
+    validations:
+      required: true

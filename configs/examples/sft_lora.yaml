@@ -1,0 +1,15 @@
+# LoRA on instruction data (Alpaca: instruction / input / output).
+model:
+  name: Qwen/Qwen2.5-0.5B-Instruct
+data:
+  name: local
+  format: alpaca
+  train_path: examples/data/alpaca.jsonl
+  pack_sequences: true
+lora:
+  enabled: true
+training:
+  batch_size: 1
+  grad_accum: 1
+  lr: 2.0e-4
+  max_steps: 100

@@ -5,7 +5,7 @@ from __future__ import annotations
 import ray.data
 
 from bhaskera.data.registry import register, register_raw
-from bhaskera.data.tokenize import tokenize_dataset
+from bhaskera.data.tokenize import load_tokenized, tokenize_dataset
 
 
 @register_raw("redpajama", text_col="text")
@@ -19,4 +19,6 @@ def _build_raw(cfg) -> ray.data.Dataset:
 @register("redpajama")
 def build(cfg, world_size: int = 1) -> ray.data.Dataset:
     """Return the tokenized RedPajama dataset, using cache if available."""
+    if cfg.data.tokenized_path:          # cached: never touch the Hub (works offline)
+        return load_tokenized(cfg.data.tokenized_path, cfg, world_size)
     return tokenize_dataset(_build_raw(cfg), cfg, "text", world_size=world_size)

@@ -1,0 +1,14 @@
+model:
+  name: "sarvamai/sarvam-30b"
+  trust_remote_code: true
+data:
+  name: "local"
+  format: "chatml"
+  train_path: "data/raw/LongAlign-10k/long.jsonl"
+  seq_len: 32768
+  pack_sequences: true
+  cache_dir: "data/cache"
+  num_workers: 32
+  tokenize_batch_size: 64
+  tokenize_compression: "snappy"
+  prefetch_batches: 2

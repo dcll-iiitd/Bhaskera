@@ -9,10 +9,12 @@ launcher/
 ├── train.py        # bhaskera-train      — Ray Train driver
 ├── worker.py       # per-GPU entry point called by Ray
 ├── tokenize.py     # bhaskera-tokenize   — one-shot tokenisation
-├── infer.py        # bhaskera-infer      — generation CLI
+├── infer.py        # bhaskera-infer      — generation CLI (vLLM, HF fallback)
+├── export.py       # bhaskera-export     — DCP checkpoint → servable HF directory
 ├── diagnostics.py  # bhaskera-diag       — NCCL + bandwidth check
 ├── dashboard.py    # bhaskera-dashboard  — MLflow UI manager
-└── monitoring.py   # MonitoringContext + ray.init kwargs
+├── ray_utils.py    # private Ray instance or RAY_ADDRESS join (shared-machine safe)
+└── monitoring.py   # MonitoringContext + Ray dashboard / metrics settings
 ```
 
 ## `train.py` — `bhaskera-train`
@@ -23,7 +25,7 @@ Unified CLI and Ray Train driver. Flow:
 2. Load YAML via `bhaskera.config.load_config`.
 3. Apply CLI overrides for monitoring flags.
 4. Build a `MonitoringContext` from `cfg.monitoring`.
-5. Initialise Ray — connects to `$RAY_ADDRESS` when set (SLURM-bootstrapped clusters), otherwise stops any stale session and starts a local cluster sized to local GPUs.
+5. Initialise Ray through `ray_utils.start_or_join_ray` — joins `$RAY_ADDRESS` when set (multi-node / SLURM; Ray token authentication handled), otherwise starts a **private** Ray instance sized to the local GPUs. It never attaches to, stops or kills other Ray processes on the machine, moves the dashboard / metrics port to a free one if the configured port is taken, and exports its own address so Ray Train's helper processes join it. `bhaskera-tokenize` and `bhaskera-diag` use the same helper.
 6. Resolve `world_size` via `_count_gpus()` (see below) and build the Ray dataset.
 7. Construct a `TorchTrainer` with `worker_fn` as the per-worker entry, `cfg.as_dict()` as `train_loop_config`, and `ScalingConfig(num_workers=N, use_gpu=True, resources_per_worker={"GPU": 1})`.
 8. `trainer.fit()` and log the best checkpoints.
@@ -62,14 +64,27 @@ Behaviour:
 
 ## `infer.py` — `bhaskera-infer`
 
-Command-line inference entry point. Reads a config, loads a model and checkpoint, and runs generation. Notable features documented in the module header:
+Generation through `bhaskera.inference.InferenceEngine`: vLLM when importable with a GPU, plain HF `generate()` otherwise (`--backend auto | vllm | hf`).
 
-- Tokens/second reported per generation, derived from output token count (not characters).
-- For thinking-style models (e.g. Param2-Thinking), `<think>` blocks are stripped from terminal output by default; `--show-thinking` retains them. Raw text is always preserved in `--output-file`.
-- TurboQuant KV-cache statistics surface when `inference.turboquant.enabled` is true.
-- Speculative decoding parameters are read from `cfg.inference.speculative`.
+- `--model` takes any HF id or local directory, including `bhaskera-export` output; `--config` supplies `model:` + `inference:`.
+- `--prompt` or `--prompt-file` (one prompt per line, or JSONL with `messages` / `prompt`); all prompts are submitted together.
+- Prompts are wrapped with the tokenizer's chat template (`--no-chat-template` to send raw text, `--system-prompt`).
+- Think-style reasoning blocks are split from the answer when the tokenizer defines the tags; `--show-reasoning` prints them. `--output-file` writes one JSON object per completion (`text`, `reasoning`, `raw`, token counts, `finish_reason`).
+- Reports completion tokens / wall time of the generate call.
 
-Typical invocations are in the module's docstring.
+## `export.py` — `bhaskera-export`
+
+Turns a DCP training checkpoint into a self-contained HF directory (safetensors shards + index, config, tokenizer, chat template, remote modeling code) that `vllm serve` and `AutoModelForCausalLM.from_pretrained` load directly. Runs on CPU — no GPUs or process group needed.
+
+```bash
+bhaskera-export --config configs/your_run.yaml --checkpoint ./checkpoints/step_0004000 \
+    --out ./export/my-model [--dtype bfloat16] [--shard-gb 5]
+bhaskera-export --config configs/your_run.yaml --latest --out ./export/my-model     # newest checkpoint
+bhaskera-export --config configs/your_run.yaml --all --out ./export/my-run          # every checkpoint
+bhaskera-export --config configs/your_run.yaml --latest --out ./export/x --lora adapter   # PEFT adapter only (or: both)
+```
+
+The model is rebuilt from the training config, the checkpoint loaded, LoRA merged, fused experts split back per expert, transformers-5 load-time conversions reverted — tensor names, shapes and dtypes equal the source checkpoint's. Without `--checkpoint` the model is exported as built from the config (useful to check the round-trip).
 
 ## `diagnostics.py` — `bhaskera-diag`
 
@@ -83,7 +98,7 @@ Use it before a long run to confirm the cluster is wired correctly.
 
 ## `dashboard.py` — `bhaskera-dashboard`
 
-Manages the MLflow UI on the login node. No Prometheus, no Grafana, no Docker. Sub-commands: `start` (default), `stop`, `status`, `tunnel`.
+Manages the MLflow UI on the login node. No Prometheus, no Grafana, no Docker. Sub-commands: `start` (default), `stop`, `status`, `tunnel`. The UI binds `127.0.0.1` (reach it through the printed `ssh -L` tunnel; `--host` changes it), and `stop` only signals a process that is the user's own MLflow UI.
 
 State files under `~/.bhaskera/`:
 
@@ -96,11 +111,11 @@ On `start`:
 1. Checks for an already-running PID; if alive, prints the tunnel command and exits.
 2. Verifies `mlflow` is on `PATH`.
 3. Ensures the store directory exists (default `$HOME/mlflow-runs`).
-4. Spawns `mlflow ui --backend-store-uri file://<store> --host <host> --port <port>` with `start_new_session=True` so it survives shell exit.
+4. Spawns `mlflow ui --backend-store-uri sqlite:///<store>/mlflow.db --default-artifact-root <store>/artifacts --host 127.0.0.1 --port <port>` (an existing old-style file store is served as-is, with a migration hint) with `start_new_session=True` so it survives shell exit.
 5. Sleeps briefly and re-checks the PID; if the process exited (e.g. port in use), prints the log path and a hint.
 6. Prints the `ssh -L <port>:localhost:<port>` command for laptops.
 
-Default port is `5000`; default store is `~/mlflow-runs` — the same path the training-side `MLflowLogger` writes to.
+Default port is `5000`; default store is `~/mlflow-runs` — the same SQLite store the training-side `MLflowLogger` writes to (`utils/loggers/mlflow_store.py` decides both).
 
 ## `monitoring.py` — observability context
 
@@ -129,16 +144,16 @@ Default port is `5000`; default store is `~/mlflow-runs` — the same path the t
 bhaskera-dashboard
 
 # (compute node) tokenise once
-bhaskera-tokenize --config configs/tokenize.yaml
+bhaskera-tokenize --config configs/examples/sft_hub_dataset.yaml
 
 # (compute node) sanity-check NCCL
 bhaskera-diag --num-workers 4
 
 # (compute node) train
-bhaskera-train --config configs/qwen.yaml --num-workers 4
+bhaskera-train --config configs/examples/sft_full.yaml --num-workers 4
 
 # (compute node) infer from a checkpoint
-bhaskera-infer --config configs/inference.yaml --prompt "..."
+bhaskera-infer --config configs/examples/inference.yaml --prompt "..."
 ```
 
 On SLURM, `scripts/submit.sh` wraps the bootstrap and forwards to `bhaskera-train`. The `RAY_ADDRESS` env var routes the launcher to the already-running cluster.

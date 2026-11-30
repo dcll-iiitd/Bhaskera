@@ -1,0 +1,14 @@
+model:
+  name: "meta-llama/Llama-3.1-8B-Instruct"
+  trust_remote_code: false
+data:
+  name: "local"
+  format: "chatml"
+  train_path: "data/raw/LongAlign-10k/long.jsonl"
+  seq_len: 65536
+  pack_sequences: true
+  cache_dir: "data/cache"
+  num_workers: 32
+  tokenize_batch_size: 64
+  tokenize_compression: "snappy"
+  prefetch_batches: 2

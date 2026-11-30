@@ -1,0 +1,15 @@
+# 32k-token packed SFT: padding-free and document-isolated (needs flash-attn).
+model:
+  name: Qwen/Qwen3-8B
+  attn_impl: flash_attention_2
+data:
+  name: local
+  format: chatml
+  train_path: examples/data/chat.jsonl    # your long-document data
+  seq_len: 32768
+  pack_sequences: true
+training:
+  batch_size: 1
+  grad_accum: 1
+  lr: 1.0e-5
+  max_steps: 100

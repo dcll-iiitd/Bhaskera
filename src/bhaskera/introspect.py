@@ -60,6 +60,12 @@ class ModelProfile:
     # Router / gate module names for freezing
     router_module_names: list[str] = field(default_factory=list)
 
+    # Number of expert containers that store all experts as stacked 3-D
+    # parameters (transformers>=5 native MoE). These already run a grouped
+    # expert kernel (config.experts_implementation) and have no per-expert
+    # modules, so expert_modules stays empty for them.
+    stacked_expert_containers: int = 0
+
     # Loss
     has_aux_loss: bool = False
     aux_loss_attr: str = "aux_loss"          # "aux_loss" or "router_logits" style
@@ -73,6 +79,15 @@ class ModelProfile:
     # Metadata
     num_hidden_layers: int = 0
     model_type: str = ""
+
+    # Set by models/ after optional kernel substitution (not by introspection):
+    #   fused_moe — expert loops replaced by grouped GEMM (moe_fused.py);
+    #               expert_modules is then empty because the per-expert
+    #               modules no longer exist.
+    #   fused_ce  — LM head computes a fused linear+cross-entropy loss when
+    #               the loop passes labels through fused_ce.labels_for().
+    fused_moe: bool = False
+    fused_ce: bool = False
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -109,14 +124,21 @@ def introspect_model(model: nn.Module) -> ModelProfile:
     profile.decoder_layer_cls = decoder_cls
 
     # MoE structural detection (validates / supplements config detection)
-    expert_cls, expert_modules, router_names = _find_moe_components(model)
-    if expert_modules:
+    expert_cls, expert_modules, router_names, n_stacked = _find_moe_components(model)
+    if expert_modules or n_stacked:
         profile.is_moe = True  # structural override — always trust the tree
         profile.expert_module_cls = expert_cls
         profile.expert_modules = expert_modules
-        profile.router_module_names = router_names
-        if profile.num_experts == 0:
+        profile.stacked_expert_containers = n_stacked
+        if profile.num_experts == 0 and expert_modules:
             profile.num_experts = len(expert_modules) // max(profile.num_hidden_layers, 1)
+        # A router scores every expert: its weight has num_experts rows. This
+        # drops look-alikes such as a shared-expert gate (Linear(H, 1)).
+        E = profile.num_experts
+        profile.router_module_names = [
+            n for n in router_names
+            if E <= 0 or _router_out_features(model.get_submodule(n)) in (None, E)
+        ]
 
     # ── Aux loss detection ──────────────────────────────────────────
     profile.has_aux_loss = _detect_aux_loss(config)
@@ -281,9 +303,19 @@ def _looks_like_router(leaf_name_lower: str) -> bool:
     return any(hint in leaf_name_lower for hint in _ROUTER_LEAF_HINTS)
 
 
+def _router_out_features(module: nn.Module) -> Optional[int]:
+    w = getattr(module, "weight", None)
+    return int(w.shape[0]) if isinstance(w, torch.Tensor) and w.dim() == 2 else None
+
+
+def _is_stacked_experts(module: nn.Module) -> bool:
+    """An experts container holding all experts as 3-D [E, out, in] params."""
+    return any(p.dim() == 3 and p.shape[0] >= 2 for p in module.parameters(recurse=False))
+
+
 def _find_moe_components(
     model: nn.Module,
-) -> tuple[Optional[type], list[nn.Module], list[str]]:
+) -> tuple[Optional[type], list[nn.Module], list[str], int]:
     """
     Walk the model tree structurally to identify expert modules and
     their associated router/gate modules.
@@ -293,9 +325,11 @@ def _find_moe_components(
         expert_modules:  flat list of all expert nn.Module instances
         router_names:    list of full dotted names of router/gate modules
                          (only those sitting next to an experts container)
+        n_stacked:       number of stacked (3-D parameter) expert containers
     """
     expert_cls: Optional[type] = None
     expert_modules: list[nn.Module] = []
+    n_stacked = 0
 
     # Step 1 — find every expert container and remember its parent path.
     expert_parent_paths: set[str] = set()
@@ -311,13 +345,16 @@ def _find_moe_components(
                 # Parent path: everything before the leaf
                 parent = ".".join(name.split(".")[:-1])
                 expert_parent_paths.add(parent)
+        elif leaf in _EXPERT_LEAF_NAMES and _is_stacked_experts(module):
+            n_stacked += 1
+            expert_parent_paths.add(".".join(name.split(".")[:-1]))
 
     # Step 2 — find shared-expert blocks (structurally, by name hint).
     # These are siblings of (or in lieu of) the main experts container,
     # so we treat their parent the same way for router detection.
     for name, module in model.named_modules():
         leaf = name.split(".")[-1].lower() if name else ""
-        if any(hint in leaf for hint in _SHARED_EXPERT_HINTS):
+        if any(hint in leaf for hint in _SHARED_EXPERT_HINTS) and not _looks_like_router(leaf):
             if isinstance(module, nn.ModuleList):
                 for child in module.children():
                     if child not in expert_modules:
@@ -329,6 +366,12 @@ def _find_moe_components(
                 expert_modules.append(module)
                 parent = ".".join(name.split(".")[:-1])
                 expert_parent_paths.add(parent)
+
+    # Shared experts run on every token; they only belong in expert_modules
+    # (the "conditionally executed per-expert modules" list) next to a
+    # per-expert ModuleList. With stacked experts there is no such list.
+    if n_stacked and expert_cls is None:
+        expert_modules = []
 
     # Step 3 — router detection, scoped to expert_parent_paths only.
     # This is the key change: only modules whose parent is the parent of
@@ -348,15 +391,15 @@ def _find_moe_components(
             if list(module.parameters()):
                 router_names.append(name)
 
-    if expert_modules:
+    if expert_modules or n_stacked:
         logger.info(
-            f"MoE detected: {len(expert_modules)} expert modules, "
+            f"MoE detected: {len(expert_modules)} expert modules, {n_stacked} stacked expert containers, "
             f"expert class={expert_cls.__name__ if expert_cls else 'N/A'}, "
             f"{len(router_names)} router modules, "
             f"{len(expert_parent_paths)} expert-block parents"
         )
 
-    return expert_cls, expert_modules, router_names
+    return expert_cls, expert_modules, router_names, n_stacked
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -457,10 +500,10 @@ _DTYPE_MAP = {
 def _resolve_dtype(model: nn.Module, config) -> torch.dtype:
     """
     Determine the model's native dtype.
-    Priority: config.torch_dtype > first parameter dtype > bfloat16 fallback.
+    Priority: config.dtype > first parameter dtype > bfloat16 fallback.
     """
     # HF stores this as a string or torch.dtype
-    cfg_dtype = getattr(config, "torch_dtype", None)
+    cfg_dtype = getattr(config, "dtype", None) or getattr(config, "__dict__", {}).get("torch_dtype")
     if cfg_dtype is not None:
         if isinstance(cfg_dtype, torch.dtype):
             return cfg_dtype

@@ -1,0 +1,13 @@
+# Continual pre-training on raw text (one {"text": ...} per line).
+model:
+  name: Qwen/Qwen2.5-0.5B
+data:
+  name: local_cpt
+  is_cpt: true
+  path: examples/data/text.jsonl
+  seq_len: 128                           # tiny for the sample data; use 2048+ on real corpora
+training:
+  batch_size: 1
+  grad_accum: 1
+  lr: 5.0e-5
+  max_steps: 100

@@ -37,9 +37,13 @@ Uses the composable `torch.distributed._composable.fsdp.fully_shard` API (requir
 
 ### Three-pass sharding
 
-1. **Per-expert** — when `profile.is_moe` and `fsdp_cfg.shard_experts_individually` and `profile.expert_modules` is non-empty, each expert module is `fully_shard`-ed as its own unit. This ensures the MoE forward only all-gathers the activated experts.
+1. **Per-expert** — when `profile.is_moe` and `fsdp_cfg.shard_experts_individually` and `profile.expert_modules` is non-empty, each expert module is `fully_shard`-ed as its own unit. Off by default and not a communication saving: the expert loop calls nearly every expert each step, so this only turns one all-gather per layer into many small latency-bound ones. Fused experts (`models/moe_fused.py`) leave `expert_modules` empty, so this step is skipped for them.
 2. **Per-decoder-layer** — every module of `decoder_cls` gets its own shard group.
 3. **Root** — the model itself is `fully_shard`-ed last.
+
+Between passes 1 and 2, **fp32 router units**: a router whose checkpoint parameters are all fp32 while `param_dtype` is lower (sigmoid routers with a correction bias, kept fp32 by the model class) gets its own unit with `MixedPrecisionPolicy(param_dtype=fp32, reduce_dtype=fp32, output_dtype=None, cast_forward_inputs=False)` and is marked `_bhaskera_fp32_unit`, so routing in training uses the same fp32 weights vLLM uses instead of a bf16-rounded copy.
+
+`fsdp.sharding_strategy`: `FULL_SHARD` (default, reshard after forward) or `SHARD_GRAD_OP` (ZeRO-2 style, `reshard_after_forward=False`). Sharding is 1-D over all ranks; hybrid (`HYBRID_SHARD`, shard within a node / replicate across nodes) is not implemented yet and falls back to `FULL_SHARD` with a warning.
 
 `decoder_cls` is resolved by `_resolve_decoder_cls()`: explicit `fsdp.transformer_layer_cls` names win (back-compat); otherwise the class from the introspection profile is used.
 
@@ -76,7 +80,7 @@ Two-path activation checkpointing:
 
 Dispatch by `ModelProfile`:
 
-- MoE with `profile.expert_modules` → each expert is checkpointed individually.
+- MoE → each decoder layer, same as dense. Per-expert checkpointing is only the fallback when no decoder layer class is known.
 - Dense (or MoE without expert detection) → each `decoder_cls` instance is checkpointed.
 
 If no target classes are found, the call is a logged no-op.
@@ -128,7 +132,7 @@ Compatibility wrapper used by the training loop. Calls `save_checkpoint`, then m
 |---|---|---|
 | Min torch | 2.4 | any supported |
 | Memory | shards params, grads, optim state | full replica per rank |
-| MoE per-expert sharding | yes, opt-in via `shard_experts_individually` | n/a |
+| MoE per-expert sharding | opt-in via `shard_experts_individually` (default: per decoder layer) | n/a |
 | `find_unused_parameters` | n/a | forced `True` for MoE |
 | Mixed precision | `MixedPrecisionPolicy` (no autocast) | `torch.autocast` in training loop |
 | Activation checkpointing | composable, post-shard | composable, pre-DDP-wrap |

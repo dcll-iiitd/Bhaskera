@@ -11,8 +11,6 @@ Usage (via srun):
 """
 from __future__ import annotations
 import argparse
-import os
-import socket
 import time
 
 import torch
@@ -49,7 +47,7 @@ def _diag_worker(_config):
     if rank == 0:
         props = torch.cuda.get_device_properties(device)
         print(f"\n{'='*50}")
-        print(f"  Bhaskera diagnostics PASSED")
+        print("  Bhaskera diagnostics PASSED")
         print(f"  World size : {world_size}")
         print(f"  GPU        : {props.name} ({props.total_memory // 1024**3} GB)")
         print(f"  NCCL BW    : {bw:.2f} GB/s")
@@ -61,11 +59,11 @@ def main():
     p.add_argument("--num-workers", type=int, default=None)
     args = p.parse_args()
 
-    import ray
     from ray.train.torch import TorchTrainer
     from ray.train import ScalingConfig, RunConfig
 
-    ray.init(ignore_reinit_error=True)
+    from bhaskera.launcher.ray_utils import start_or_join_ray
+    start_or_join_ray()                                  # private instance unless RAY_ADDRESS is set
     num_workers = args.num_workers or torch.cuda.device_count()
 
     TorchTrainer(

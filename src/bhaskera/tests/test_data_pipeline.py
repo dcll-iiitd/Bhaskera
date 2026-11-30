@@ -162,3 +162,150 @@ def test_cache_invalidation():
 
     assert hash_sft_default != hash_sft_packed
     assert hash_sft_packed != hash_cpt
+
+
+def test_manual_chatml_fallback_matches_single_pass_tokenization():
+    """The template-less ChatML fallback must equal tokenizing the whole string once
+    (BPE merges across role/content seams) and label only assistant content."""
+    tokenizers = pytest.importorskip("tokenizers")
+    from transformers import PreTrainedTokenizerFast
+
+    from bhaskera.data.formats.builtins import _manual_chatml_tokenize
+
+    tk = tokenizers.Tokenizer(tokenizers.models.BPE(unk_token="[UNK]"))
+    tk.pre_tokenizer = tokenizers.pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tk.decoder = tokenizers.decoders.ByteLevel()
+    trainer = tokenizers.trainers.BpeTrainer(vocab_size=300, special_tokens=["[UNK]"],
+                                             initial_alphabet=tokenizers.pre_tokenizers.ByteLevel.alphabet())
+    corpus = ["<|im_start|>user\nhello there<|im_end|>\n<|im_start|>assistant\nhi friend<|im_end|>\n"] * 50
+    tk.train_from_iterator(corpus, trainer)
+    tok = PreTrainedTokenizerFast(tokenizer_object=tk)
+
+    msgs = [{"role": "user", "content": "hello there"}, {"role": "assistant", "content": "hi friend"}]
+    ids, labels = _manual_chatml_tokenize(tok, msgs)
+    full = "".join(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in msgs)
+    assert ids == tok.encode(full, add_special_tokens=False)
+    supervised = tok.decode([i for i, lab in zip(ids, labels) if lab != -100])
+    assert "hi friend" in supervised and "hello" not in supervised
+
+
+def test_load_config_resolves_relative_paths(tmp_path, monkeypatch):
+    """Ray Train workers run in their own directory: relative paths must be made absolute on load."""
+    from bhaskera.config import load_config
+    (tmp_path / "local-model").mkdir()
+    cfg_file = tmp_path / "c.yaml"
+    cfg_file.write_text(
+        "model: {name: local-model}\n"
+        "data: {train_path: data/train.jsonl, cache_dir: cache, tokenized_path: s3://bucket/x}\n"
+        "checkpoint: {save_dir: ckpt}\n")
+    monkeypatch.chdir(tmp_path)
+    cfg = load_config(str(cfg_file))
+    assert cfg.model.name == str(tmp_path / "local-model")
+    assert cfg.data.train_path == str(tmp_path / "data/train.jsonl")
+    assert cfg.data.cache_dir == str(tmp_path / "cache")
+    assert cfg.data.tokenized_path == "s3://bucket/x"
+    assert cfg.checkpoint.save_dir == str(tmp_path / "ckpt")
+    hub = tmp_path / "h.yaml"
+    hub.write_text("model: {name: Qwen/Qwen3-8B}\n")
+    assert load_config(str(hub)).model.name == "Qwen/Qwen3-8B"
+
+
+def test_reference_config_matches_code_defaults():
+    """configs/reference.yaml documents every key with its default — it must not drift from config.py."""
+    from pathlib import Path
+
+    from bhaskera.config import Config, load_config
+    ref = Path(__file__).resolve().parents[3] / "configs" / "reference.yaml"
+    loaded, default = load_config(str(ref)).as_dict(), Config().as_dict()
+    loaded["checkpoint"]["save_dir"] = default["checkpoint"]["save_dir"]   # paths are made absolute on load
+    loaded["data"]["cache_dir"] = default["data"]["cache_dir"]
+    def keys(d, p=""):
+        return {f"{p}{k}" for k, v in d.items() for k in ([k] if not isinstance(v, dict) or not v else [])} | {
+            kk for k, v in d.items() if isinstance(v, dict) and v for kk in keys(v, f"{p}{k}.")}
+    assert keys(loaded) == keys(default)
+    assert loaded == default
+
+
+def test_shipped_configs_load_and_example_data_exists(monkeypatch):
+    """Every config in configs/examples, configs/benchmarks and the reference parses; example data exists."""
+    from pathlib import Path
+
+    from bhaskera.config import load_config
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.chdir(root)                                    # examples use repo-relative paths
+    files = sorted((root / "configs").glob("examples/**/*.yaml")) + sorted((root / "configs").glob("benchmarks/*.yaml"))
+    assert len(files) > 20
+    for f in files:
+        cfg = load_config(str(f))
+        if "examples" in f.parts:
+            for p in (cfg.data.train_path, cfg.data.path, cfg.data.val_path):
+                assert p is None or Path(p).exists(), (f.name, p)
+
+
+def test_every_yaml_value_reaches_the_config(tmp_path):
+    """Non-default values must survive parsing (evaluation.offload_optimizer used to be dropped)."""
+    from bhaskera.config import load_config
+    f = tmp_path / "c.yaml"
+    f.write_text("evaluation: {enabled: true, offload_optimizer: false}\n"
+                 "monitoring: {dashboard: false, metrics: {gpu: false}}\n"
+                 "lora: {freeze_router: false}\n")
+    cfg = load_config(str(f))
+    assert cfg.evaluation.offload_optimizer is False
+    assert cfg.monitoring.dashboard is False and cfg.monitoring.metrics.gpu is False
+    assert cfg.lora.freeze_router is False
+
+
+def test_parser_applies_every_config_field(tmp_path, monkeypatch):
+    """Write every field of the schema with a non-default value: each must arrive in the parsed
+    config (path fields are compared after they are made absolute)."""
+    import dataclasses
+    import os
+
+    import yaml
+
+    from bhaskera.config import Config, load_config
+
+    def mutate(f, v):
+        t = str(f.type)
+        if v is None:
+            return 7 if "int" in t else 0.25 if "float" in t else "set_value"
+        if isinstance(v, bool):
+            return not v
+        if isinstance(v, int):
+            return v + 3
+        if isinstance(v, float):
+            return v * 2 + 0.5
+        if isinstance(v, str):
+            return v + "_x"
+        if isinstance(v, list):
+            return ["a_x", "b_x"]
+        if isinstance(v, dict):
+            return {"k_x": 1}
+        return v
+
+    def build(dc):
+        return {f.name: build(getattr(dc, f.name)) if dataclasses.is_dataclass(getattr(dc, f.name))
+                else mutate(f, getattr(dc, f.name)) for f in dataclasses.fields(dc)}
+
+    raw = build(Config())
+    raw["training"]["distributed"]["strategy"] = "ddp"
+    raw["model"]["quantization"] = "none"
+    raw["logging"]["tracker"] = "none"
+    f = tmp_path / "all.yaml"
+    f.write_text(yaml.safe_dump(raw))
+    monkeypatch.chdir(tmp_path)
+    got = load_config(str(f)).as_dict()
+    paths = {("data", k) for k in ("path", "train_path", "val_path", "tokenized_path",
+                                    "val_tokenized_path", "cache_dir")} | {("checkpoint", "save_dir"), ("checkpoint", "export_hf_dir")}
+
+    missing = []
+    def walk(a, b, trail):
+        for k, v in a.items():
+            if isinstance(v, dict) and k not in ("format_options", "engine_kwargs", "kwargs"):
+                walk(v, b[k], trail + (k,))
+            elif (trail[-1:] + (k,)) in paths:
+                assert b[k] == os.path.abspath(os.path.expanduser(v)), (trail, k)
+            elif b.get(k) != v:
+                missing.append(".".join(trail + (k,)))
+    walk(raw, got, ())
+    assert not missing, f"fields not read from YAML: {missing}"

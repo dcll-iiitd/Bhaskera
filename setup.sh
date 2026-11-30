@@ -1,16 +1,37 @@
 #!/usr/bin/env bash
 # =============================================================================
-# Bhaskera — fully automatic setup
-# Works on: local workstation, HPC login node (module or spack), compute node
+# Bhaskera — one-command setup
+# Works on: a GPU workstation or cloud VM, an HPC login/compute node (module,
+# spack or SLURM), or a CPU-only machine (development / tests).
 #
 # Usage:
-#   bash setup.sh
+#   bash setup.sh [options]
 #
-# Optional overrides:
-#   BHASKERA_CUDA=12.4   bash setup.sh
-#   BHASKERA_VENV=/path  bash setup.sh
+# Options (each also settable as an environment variable):
+#   --venv PATH       virtualenv location            (BHASKERA_VENV, default ./.venv)
+#   --cuda X.Y        skip detection, use this CUDA  (BHASKERA_CUDA)
+#   --cpu             CPU-only install: tests, configs, HF inference
+#   --no-vllm         skip vLLM; inference falls back to HF generate (BHASKERA_NO_VLLM=1)
+#   --no-flash-attn   skip flash-attn; use attn_impl: sdpa      (BHASKERA_NO_FLASH_ATTN=1)
+#   --dev             also install pytest + ruff
+#   -h, --help        show this help
 # =============================================================================
 set -euo pipefail
+
+usage() { sed -n '3,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
+BHASKERA_DEV=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --venv)          BHASKERA_VENV="$2"; shift 2 ;;
+        --cuda)          BHASKERA_CUDA="$2"; shift 2 ;;
+        --cpu)           BHASKERA_CUDA=cpu; shift ;;
+        --no-vllm)       BHASKERA_NO_VLLM=1; shift ;;
+        --no-flash-attn) BHASKERA_NO_FLASH_ATTN=1; shift ;;
+        --dev)           BHASKERA_DEV=1; shift ;;
+        -h|--help)       usage ;;
+        *) echo "Unknown option: $1 (see bash setup.sh --help)" >&2; exit 2 ;;
+    esac
+done
 
 PROBE_TIMEOUT=120
 
@@ -45,9 +66,14 @@ cuda_to_torch_tag() {
 
     local f; f=$(echo "$ver" | grep -oP '^\d+\.\d+' || echo "0.0")
 
-    if   ver_lt "$f" "12.0"; then echo "cu118"
-    elif ver_lt "$f" "12.3"; then echo "cu121"
-    else                          echo "cu124"
+    # nvidia-smi reports the newest CUDA the *driver* supports; pick the
+    # newest PyTorch wheel tag that driver can run.
+    if   ver_lt "$f" "12.1"; then echo "cu118"
+    elif ver_lt "$f" "12.4"; then echo "cu121"
+    elif ver_lt "$f" "12.6"; then echo "cu124"
+    elif ver_lt "$f" "12.8"; then echo "cu126"
+    elif ver_lt "$f" "13.0"; then echo "cu128"
+    else                          echo "cu130"
     fi
 }
 
@@ -57,10 +83,10 @@ cuda_to_torch_tag() {
 # ─────────────────────────────────────────────────────────────────────────────
 spack_load_cuda() {
     # Check if spack is available (either already on PATH or via setup script)
-    local spack_setup="/home/apps/SPACK/spack/share/spack/setup-env.sh"
+    local spack_setup="${BHASKERA_SPACK_SETUP:-${SPACK_ROOT:+$SPACK_ROOT/share/spack/setup-env.sh}}"
 
     if ! command -v spack &>/dev/null; then
-        if [[ -f "$spack_setup" ]]; then
+        if [[ -n "$spack_setup" && -f "$spack_setup" ]]; then
             info "Sourcing Spack from $spack_setup"
             # shellcheck disable=SC1090
             source "$spack_setup"
@@ -238,8 +264,7 @@ detect_cuda() {
     fi
 
     # Layer 5: Spack — auto-load best available CUDA 12.x
-    if command -v spack &>/dev/null || \
-       [[ -f "/home/apps/SPACK/spack/share/spack/setup-env.sh" ]]; then
+    if command -v spack &>/dev/null || [[ -n "${BHASKERA_SPACK_SETUP:-}" || -n "${SPACK_ROOT:-}" ]]; then
         local v; v=$(spack_load_cuda || true)
         if [[ -n "$v" && "$v" != "cpu" ]]; then
             # After spack load, nvcc is now on PATH — confirm
@@ -305,21 +330,33 @@ if ! command -v uv &>/dev/null; then
     export PATH="$HOME/.local/bin:$PATH"
 fi
 
-# ── create venv pinned to Python 3.11 ───────────────────────────────────────
-uv venv "$VENV" --python 3.11
+# ── create venv pinned to Python 3.12 ───────────────────────────────────────
+uv venv "$VENV" --python 3.12 --allow-existing   # re-running updates in place
 
 source "$VENV/bin/activate"
 
-# ── install torch with correct CUDA flavor FIRST ────────────────────────────
-uv pip install torch torchvision torchaudio \
-    --index-url "$TORCH_INDEX" \
-    --quiet
+# ── torch: via vLLM on GPU nodes, plain wheel otherwise ──────────────────────
+# vLLM (the preferred inference backend, also the RL rollout engine) pins an
+# exact torch build; installing it first lets it choose torch, and the
+# training stack runs on that same torch (one environment for train + serve).
+# BHASKERA_NO_VLLM=1 (or a CPU-only node) installs plain torch instead and
+# inference uses the HF generate fallback.
+if [[ "$CUDA_VER" != "cpu" && "${BHASKERA_NO_VLLM:-0}" != "1" ]]; then
+    info "Installing vLLM (brings its pinned CUDA torch build)..."
+    uv pip install vllm --torch-backend=auto --quiet
+else
+    uv pip install torch torchvision torchaudio \
+        --index-url "$TORCH_INDEX" \
+        --quiet
+fi
 
 # ── install bhaskera ────────────────────────────────────────────────────────
 # This pulls in liger-kernel (declared in pyproject.toml) too — it's a pure
 # Python package on top of the torch+triton we just installed, so it slots
 # in without any CUDA-compiler dance.
-uv pip install -e "$SCRIPT_DIR[wandb,mlflow]" --quiet
+EXTRAS="wandb,mlflow"
+[[ "$BHASKERA_DEV" == "1" ]] && EXTRAS="$EXTRAS,dev"
+uv pip install -e "$SCRIPT_DIR[$EXTRAS]" --quiet
 
 # ── install flash-attn (GPU only, post-torch, out-of-band) ──────────────────
 # flash-attn ships a CUDA extension whose setup.py imports torch at build
@@ -334,7 +371,9 @@ uv pip install -e "$SCRIPT_DIR[wandb,mlflow]" --quiet
 #     or an unsupported GPU arch), the rest of the framework still works
 #     with attn_impl=sdpa or eager. We surface a clear message so the user
 #     can retry on a compute node.
-if [[ "$CUDA_VER" != "cpu" ]]; then
+if [[ "$CUDA_VER" != "cpu" && "${BHASKERA_NO_FLASH_ATTN:-0}" == "1" ]]; then
+    info "Skipping flash-attn (--no-flash-attn) — set model.attn_impl: sdpa"
+elif [[ "$CUDA_VER" != "cpu" ]]; then
     echo ""
     info "Installing flash-attn (CUDA extension — may take several minutes on first build)..."
 
@@ -347,7 +386,66 @@ if [[ "$CUDA_VER" != "cpu" ]]; then
     # Cap build parallelism — flash-attn's nvcc jobs are memory-hungry
     export MAX_JOBS="${MAX_JOBS:-4}"
 
-    if uv pip install flash-attn --no-build-isolation --quiet; then
+    # torch's extension builder refuses an nvcc whose CUDA major version
+    # differs from the one torch was built with (vLLM may pull e.g. a cu13x
+    # torch while /usr/local/cuda still points at 12.x). Find a matching
+    # toolkit among CUDA_HOME, nvcc on PATH and /usr/local/cuda-*.
+    TORCH_CUDA=$(python -c "import torch; print(torch.version.cuda or '')")
+    match_cuda_home() {
+        local want="${TORCH_CUDA%%.*}" best="" best_minor=-1 c v
+        for c in "${CUDA_HOME:-}" "$(dirname "$(dirname "$(command -v nvcc 2>/dev/null || echo /x/x)")")" /usr/local/cuda /usr/local/cuda-*; do
+            [[ -x "$c/bin/nvcc" ]] || continue
+            v=$("$c/bin/nvcc" --version | grep -oP 'release \K[0-9]+\.[0-9]+' | head -1)
+            [[ "${v%%.*}" == "$want" ]] || continue
+            if (( ${v#*.} > best_minor )); then best="$c"; best_minor=${v#*.}; fi
+        done
+        echo "$best"
+    }
+    FA_CUDA_HOME=$(match_cuda_home)
+    if [[ -n "$FA_CUDA_HOME" ]]; then
+        export CUDA_HOME="$FA_CUDA_HOME" PATH="$FA_CUDA_HOME/bin:$PATH"
+        info "Using CUDA toolkit $FA_CUDA_HOME for a flash-attn build (torch built with CUDA $TORCH_CUDA)"
+    fi
+
+    # Wheels built here are cached per torch build, so other machines that
+    # share this home directory install in seconds instead of recompiling.
+    TORCH_TAG_FULL=$(python -c "import torch; print(torch.__version__)")
+    WHEEL_CACHE="${BHASKERA_WHEEL_CACHE:-$HOME/.cache/bhaskera/wheels}/torch-$TORCH_TAG_FULL"
+
+    # Prebuilt wheels exist only for older torch builds; newer torch headers
+    # need C++20, which flash-attn 2.x's setup.py does not request — so on a
+    # failed default install, build the sdist with -std=c++20 for this GPU's
+    # architecture only (much faster than all archs).
+    build_flash_attn_cxx20() {
+        [[ -n "$FA_CUDA_HOME" ]] || { warn "No CUDA toolkit with major version ${TORCH_CUDA%%.*} found (torch is built with CUDA $TORCH_CUDA) — cannot compile flash-attn. Install that toolkit or point CUDA_HOME at it, then rerun."; return 1; }
+        local work arch
+        work=$(mktemp -d)
+        arch=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d '.')
+        local url
+        url=$(python -c "import json,urllib.request as u; d=json.load(u.urlopen('https://pypi.org/pypi/flash-attn/json')); print([x['url'] for x in d['urls'] if x['packagetype']=='sdist'][0])") || return 1
+        curl -sL -o "$work/fa.tar.gz" "$url" && tar xzf "$work/fa.tar.gz" -C "$work" || return 1
+        local src; src=$(ls -d "$work"/flash_attn-*/ | head -1)
+        sed -i 's/std=c++17/std=c++20/g' "$src/setup.py"
+        mkdir -p "$WHEEL_CACHE"
+        info "Compiling flash-attn for sm_${arch:-90} (MAX_JOBS=$MAX_JOBS) — this takes a while..."
+        FLASH_ATTN_CUDA_ARCHS="${FLASH_ATTN_CUDA_ARCHS:-${arch:-90}}" FLASH_ATTENTION_FORCE_BUILD=TRUE \
+            uv build --wheel --no-build-isolation -q -o "$WHEEL_CACHE" "$src" || return 1
+        uv pip install "$WHEEL_CACHE"/flash_attn-*.whl --quiet
+    }
+    cached_flash_attn() {
+        [[ -n "${BHASKERA_FLASH_ATTN_WHEEL:-}" ]] && { uv pip install "$BHASKERA_FLASH_ATTN_WHEEL" --quiet; return; }
+        ls "$WHEEL_CACHE"/flash_attn-*.whl &>/dev/null || return 1
+        info "Using cached flash-attn wheel from $WHEEL_CACHE"
+        uv pip install "$WHEEL_CACHE"/flash_attn-*.whl --quiet
+    }
+    # Default attempt: a matching prebuilt wheel (flash-attn's setup.py
+    # downloads one when it exists) — only worth trying when nvcc matches.
+    default_flash_attn() {
+        [[ -n "$FA_CUDA_HOME" ]] || return 1
+        uv pip install flash-attn --no-build-isolation --quiet
+    }
+
+    if cached_flash_attn || default_flash_attn || build_flash_attn_cxx20; then
         ok "flash-attn installed (MAX_JOBS=$MAX_JOBS)"
     else
         warn "flash-attn install failed — training will still work with"
@@ -368,8 +466,10 @@ print(f"   python       : {sys.version.split()[0]}")
 print(f"   torch        : {torch.__version__}")
 print(f"   CUDA built   : {torch.version.cuda}")
 print(f"   CUDA visible : {torch.cuda.is_available()}")
-if not torch.cuda.is_available():
-    print("   (no GPU on login node — expected, will work on compute nodes)")
+if torch.cuda.is_available():
+    print(f"   GPUs         : {torch.cuda.device_count()} × {torch.cuda.get_device_name(0)}")
+else:
+    print("   (no GPU visible — expected on a CPU machine or a cluster login node)")
 
 # Report optional accelerators — absence is not a failure.
 try:
@@ -383,12 +483,20 @@ try:
     print(f"   flash-attn   : {getattr(fa, '__version__', 'installed')}")
 except Exception as e:
     print(f"   flash-attn   : NOT available ({type(e).__name__})")
+
+import transformers
+print(f"   transformers : {transformers.__version__}")
+try:
+    vl = importlib.import_module("vllm")
+    print(f"   vllm         : {vl.__version__}  (inference backend: vllm, HF fallback)")
+except Exception as e:
+    print(f"   vllm         : NOT available ({type(e).__name__}) — inference uses HF generate")
 EOF
 
 # ── write portable activate helper ───────────────────────────────────────────
 ACTIVATE_SCRIPT="$PWD/bhaskera-activate.sh"
 CUDA_MAJOR_MINOR=$(echo "$CUDA_VER" | grep -oP '^\d+\.\d+' || echo "")
-SPACK_SETUP="/home/apps/SPACK/spack/share/spack/setup-env.sh"
+SPACK_SETUP="${BHASKERA_SPACK_SETUP:-${SPACK_ROOT:+$SPACK_ROOT/share/spack/setup-env.sh}}"
 
 # Capture the spack hash that was loaded (if any) for reproducibility
 SPACK_CUDA_HASH=""
@@ -399,11 +507,11 @@ fi
 
 cat > "$ACTIVATE_SCRIPT" <<ACTIVATE
 #!/usr/bin/env bash
-# Auto-generated by bhaskera/setup.sh - do not edit manually
+# Auto-generated by bhaskera/setup.sh - do not edit manually (machine-specific, not tracked)
 # Source this at the top of your SLURM job scripts
 
 # Load CUDA via spack or module
-if [[ -f "$SPACK_SETUP" ]] && [[ -n "$SPACK_CUDA_HASH" ]]; then
+if [[ -n "$SPACK_SETUP" && -f "$SPACK_SETUP" ]] && [[ -n "$SPACK_CUDA_HASH" ]]; then
     source "$SPACK_SETUP" 2>/dev/null || true
     spack load $SPACK_CUDA_HASH 2>/dev/null || true
 elif command -v module &>/dev/null && [[ -n "$CUDA_MAJOR_MINOR" ]]; then
@@ -415,12 +523,16 @@ ACTIVATE
 
 chmod +x "$ACTIVATE_SCRIPT"
 
+NGPU=$(nvidia-smi -L 2>/dev/null | wc -l || echo 0)
 echo ""
 ok "Setup complete!"
 echo ""
-echo "  Local / interactive:"
-echo "    source $VENV/bin/activate"
-echo ""
-echo "  In every SLURM job script — just one line:"
-echo "    source $ACTIVATE_SCRIPT"
+echo "  Activate:          source $VENV/bin/activate"
+echo "  Run the tests:     pytest src/bhaskera/tests src/bhaskera/inference/tests -q"
+if [[ "$NGPU" -gt 0 && "$CUDA_VER" != "cpu" ]]; then
+echo "  Train (this box):  bhaskera-train --config <config.yaml> --num-workers $NGPU"
+fi
+echo "  Several machines:  ray start --head  (then ray start --address=<head>:6379 on the others),"
+echo "                     then RAY_ADDRESS=<head>:6379 bhaskera-train --config ... --num-workers <total GPUs>"
+echo "  SLURM job scripts: source $ACTIVATE_SCRIPT   then see scripts/submit.sh"
 echo ""

@@ -1,0 +1,62 @@
+model:
+  name: "sarvamai/sarvam-30b"
+  dtype: "bfloat16"
+  attn_impl: "flash_attention_2"
+  trust_remote_code: true
+  use_liger_kernel: false
+data:
+  name: "local"
+  format: "chatml"
+  seq_len: 32768
+  num_workers: 8
+  tokenized_path: "data/cache/local_train_7311095f1acb51aa"
+  prefetch_batches: 4
+  local_shuffle_buffer_multiplier: 10
+  pack_sequences: true
+lora:
+  enabled: true
+  r: 16
+  alpha: 32
+  dropout: 0.05
+  target_modules: ["auto"]
+  include_experts: false
+  freeze_router: true
+moe:
+  expert_backend: "native"
+  aux_loss_weight: 0.01
+  freeze_router: true
+  log_expert_utilization: false
+
+training:
+  batch_size: 1
+  grad_accum: 1
+  lr: 2.0e-4
+  max_steps: 25
+  num_epochs: 1
+  warmup_steps: 5
+  max_grad_norm: 1.0
+  seed: 42
+  distributed:
+    strategy: "fsdp"
+    fsdp:
+      sharding_strategy: "FULL_SHARD"
+      param_dtype: "bfloat16"
+      reduce_dtype: "float32"
+      buffer_dtype: "bfloat16"
+      activation_checkpointing: true
+      cpu_offload: false
+      shard_experts_individually: false
+checkpoint:
+  enabled: false
+  save_dir: "checkpoints/sarvam30b_lora"
+logging:
+  tracker: "ray"
+  project: "bhaskera-moe-bench"
+  run_name: "long_sarvam30b_lora_native"
+monitoring:
+  dashboard: false
+  metrics:
+    enabled: true
+    throughput: true
+    throughput_window: 5
+    throughput_warmup: 5

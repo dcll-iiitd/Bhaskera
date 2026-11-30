@@ -13,7 +13,6 @@ import re
 import shutil
 from pathlib import Path
 
-import torch
 import torch.distributed as dist
 
 from bhaskera.distributed import load_checkpoint, save_checkpoint

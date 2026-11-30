@@ -1,0 +1,10 @@
+# Fine-tuning on a dataset from the Hugging Face Hub (UltraChat 200k).
+model:
+  name: Qwen/Qwen2.5-0.5B-Instruct
+data:
+  name: ultrachat
+  format: chatml
+  pack_sequences: true
+training:
+  lr: 1.0e-5
+  max_steps: 100

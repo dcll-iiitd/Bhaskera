@@ -1,0 +1,13 @@
+model:
+  name: "meta-llama/Llama-3.1-8B-Instruct"
+  trust_remote_code: false
+data:
+  name: "ultrachat"
+  format: "chatml"
+  seq_len: 2048
+  pack_sequences: true
+  cache_dir: "data/cache"
+  num_workers: 32
+  tokenize_batch_size: 128
+  tokenize_compression: "snappy"
+  prefetch_batches: 2

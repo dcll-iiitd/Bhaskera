@@ -1,0 +1,18 @@
+# QLoRA: 4-bit base model + LoRA adapters (pip install bitsandbytes; DDP only).
+model:
+  name: Qwen/Qwen2.5-7B-Instruct
+  quantization: qlora
+data:
+  name: local
+  format: chatml
+  train_path: examples/data/chat.jsonl
+  pack_sequences: true
+lora:
+  enabled: true
+training:
+  batch_size: 1
+  grad_accum: 1
+  lr: 2.0e-4
+  max_steps: 100
+  distributed:
+    strategy: ddp

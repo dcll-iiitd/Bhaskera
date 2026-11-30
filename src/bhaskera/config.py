@@ -3,6 +3,8 @@ Bhaskera config — single source of truth.
 """
 from __future__ import annotations
 
+import os
+
 from dataclasses import asdict, dataclass, field
 from typing import Any, Optional, Union
 
@@ -33,6 +35,10 @@ class ModelConfig:
     trust_remote_code: bool = False
     use_liger_kernel: bool = True
     quantization: str = "none"
+    # Compute CE from hidden states chunk-wise instead of materialising
+    # [B, T, vocab] logits (models/fused_ce.py). Auto-skips heads whose
+    # logits are post-processed (softcapping, logit scaling).
+    fused_linear_ce: bool = True
 
 @dataclass
 class LoraConfig:
@@ -53,37 +59,46 @@ class MoEConfig:
     freeze_router: bool = True
     log_expert_utilization: bool = True
     log_every_n_steps: int = 10
+    # Expert execution (models/moe_fused.py):
+    #   auto       grouped GEMM on sm90+/bf16, else sorted per-expert matmuls
+    #   grouped_mm force torch._grouped_mm (falls back if unsupported)
+    #   loop       sorted per-expert matmuls (one host sync per block)
+    #   native     leave the model's own MoE forward untouched
+    expert_backend: str = "auto"
+    # "float32" computes nn.Linear router logits in fp32 (Megatron's
+    # moe_router_dtype); "auto" keeps the model's own router precision.
+    router_dtype: str = "auto"
 
 
 @dataclass
-class TurboQuantConfig:
-    enabled: bool = False
-    key_bits: int = 4
-    value_bits: int = 2
-    residual_window: int = 128
-    protected_layers: int = 2
-
-
-@dataclass
-class SpeculativeConfig:
-    enabled: bool = False
-    draft_model_name: str = ""
-    num_draft_tokens: int = 5
+class VLLMConfig:
+    tensor_parallel_size: int = 1
+    gpu_memory_utilization: float = 0.9
+    max_model_len: Optional[int] = None
+    enable_prefix_caching: bool = True
+    kv_cache_dtype: str = "auto"          # "fp8" halves KV memory on H100
+    enforce_eager: bool = False           # True disables CUDA graphs (debugging)
+    # Any other vllm.LLM(...) argument, passed through verbatim
+    # (speculative_config, quantization, max_num_seqs, ...).
+    engine_kwargs: dict = field(default_factory=dict)
 
 
 @dataclass
 class InferenceConfig:
+    backend: str = "auto"                 # auto (vLLM if available, else HF) | vllm | hf
     max_new_tokens: int = 512
     temperature: float = 1.0
     top_p: float = 0.9
-    top_k: int = 50
-    do_sample: bool = True
-    batch_size: int = 1
-    kv_cache: str = "static"
-    device: str = "auto"
-    torch_compile: bool = False
-    turboquant: TurboQuantConfig = field(default_factory=TurboQuantConfig)
-    speculative: SpeculativeConfig = field(default_factory=SpeculativeConfig)
+    top_k: int = 50                       # <= 0 disables
+    do_sample: bool = True                # false → greedy
+    repetition_penalty: float = 1.0
+    stop: list = field(default_factory=list)
+    seed: Optional[int] = None
+    chat_template: bool = True            # wrap string prompts with the tokenizer's template
+    system_prompt: Optional[str] = None
+    batch_size: int = 8                   # HF backend micro-batch (vLLM schedules itself)
+    device: str = "auto"                  # HF backend: auto (all GPUs) | cuda:N | cpu | mps
+    vllm: VLLMConfig = field(default_factory=VLLMConfig)
 
 
 @dataclass
@@ -117,7 +132,7 @@ class DataConfig:
 
     # ── Phase 1: persistent-cache plumbing ─────────────────────────────────
     tokenized_path: Optional[str] = None
-    cache_dir: Optional[str] = None
+    cache_dir: Optional[str] = "~/.cache/bhaskera/tokenized"
     overwrite_cache: bool = False
     tokenize_batch_size: int = 128
     tokenize_compression: str = "snappy"     # snappy | zstd | none
@@ -145,7 +160,10 @@ class FSDPConfig:
     buffer_dtype: str = "bfloat16"
     activation_checkpointing: bool = True
     cpu_offload: bool = False
-    shard_experts_individually: bool = True
+    # Off by default: one FSDP unit per expert means one tiny all-gather
+    # per expert per layer, which is latency-bound. Ignored when experts
+    # are fused (there are no per-expert modules left to wrap).
+    shard_experts_individually: bool = False
 
 
 @dataclass
@@ -190,6 +208,10 @@ class CheckpointConfig:
     save_interval: int = 1
     save_interval_unit: str = "epoch"
     keep_last_n: int = 2
+    # Write a servable HF model dir (bhaskera.serving.export_hf) when
+    # training finishes: LoRA merged, MoE experts un-fused, source names.
+    export_hf: bool = False
+    export_hf_dir: Optional[str] = None      # default: <save_dir>/hf_final
 
 
 @dataclass
@@ -199,6 +221,11 @@ class LoggingConfig:
     run_name: str = "run"
     mlflow_tracking_uri: Optional[str] = None
     log_gpu_every_n_steps: int = 10
+    # ray.train.report() is a collective across all workers and the Train
+    # controller (~1 s each on Ray 2.5x+). Calling it every optimizer step
+    # stalled training for longer than the step itself, so the Ray tracker
+    # reports every N steps; evaluation/benchmark metrics always go through.
+    ray_report_every_n_steps: int = 50
     tags: list[str] = field(default_factory=list)
     group: Optional[str] = None
 
@@ -214,7 +241,6 @@ class MetricsConfig:
     cpu: bool = True
     cuda_memory: bool = True
     throughput: bool = True
-    peak_tflops_per_gpu: float = 312.0
     throughput_window: int = 50
     throughput_warmup: int = 5
 
@@ -280,15 +306,12 @@ def _dict_to_config(raw: dict) -> Config:
     lora_raw    = _get(raw, "lora",     default={}) or {}
     moe_raw     = _get(raw, "moe",      default={}) or {}
     infer_raw   = _get(raw, "inference", default={}) or {}
-    tq_raw      = _get(raw, "inference", "turboquant", default={}) or {}
-    spec_raw    = _get(raw, "inference", "speculative", default={}) or {}
+    vllm_raw    = _get(raw, "inference", "vllm", default={}) or {}
     eval_raw    = _get(raw, "evaluation", default={}) or {}
     val_raw     = _get(raw, "evaluation", "validation", default={}) or {}
     bench_raw   = _get(raw, "evaluation", "benchmarks", default={}) or {}
 
     mon_raw     = _get(raw, "monitoring", default={}) or {}
-    prom_raw    = _get(raw, "monitoring", "prometheus", default={}) or {}
-    graf_raw    = _get(raw, "monitoring", "grafana",    default={}) or {}
     metrics_raw = _get(raw, "monitoring", "metrics",    default={}) or {}
 
     plugins_raw = _get(raw, "plugins", default={}) or {}
@@ -304,6 +327,7 @@ def _dict_to_config(raw: dict) -> Config:
             trust_remote_code=model_raw.get("trust_remote_code", False),
             use_liger_kernel=bool(model_raw.get("use_liger_kernel", True)),
             quantization=str(model_raw.get("quantization", "none")),
+            fused_linear_ce=bool(model_raw.get("fused_linear_ce", True)),
         ),
         data=DataConfig(
             name=data_raw.get("name", "ultrachat"),
@@ -312,7 +336,7 @@ def _dict_to_config(raw: dict) -> Config:
             is_cpt=bool(data_raw.get("is_cpt", False)),
 
             tokenized_path=data_raw.get("tokenized_path"),
-            cache_dir=data_raw.get("cache_dir"),
+            cache_dir=data_raw.get("cache_dir", "~/.cache/bhaskera/tokenized"),
             overwrite_cache=bool(data_raw.get("overwrite_cache", False)),
             tokenize_batch_size=int(data_raw.get("tokenize_batch_size", 128)),
             tokenize_compression=str(data_raw.get("tokenize_compression", "snappy")),
@@ -346,6 +370,8 @@ def _dict_to_config(raw: dict) -> Config:
             freeze_router=bool(moe_raw.get("freeze_router", True)),
             log_expert_utilization=bool(moe_raw.get("log_expert_utilization", True)),
             log_every_n_steps=int(moe_raw.get("log_every_n_steps", 10)),
+            expert_backend=str(moe_raw.get("expert_backend", "auto")),
+            router_dtype=str(moe_raw.get("router_dtype", "auto")),
         ),
         training=TrainingConfig(
             batch_size=int(train_raw.get("batch_size", 2)),
@@ -377,7 +403,7 @@ def _dict_to_config(raw: dict) -> Config:
                     activation_checkpointing=bool(fsdp_raw.get("activation_checkpointing", True)),
                     cpu_offload=bool(fsdp_raw.get("cpu_offload", False)),
                     shard_experts_individually=bool(
-                        fsdp_raw.get("shard_experts_individually", True)
+                        fsdp_raw.get("shard_experts_individually", False)
                     ),
                 ),
                 ddp=DDPConfig(
@@ -395,6 +421,8 @@ def _dict_to_config(raw: dict) -> Config:
             save_interval=int(ckpt_raw.get("save_interval", 1)),
             save_interval_unit=str(ckpt_raw.get("save_interval_unit", "epoch")).lower(),
             keep_last_n=int(ckpt_raw.get("keep_last_n", 2)),
+            export_hf=bool(ckpt_raw.get("export_hf", False)),
+            export_hf_dir=ckpt_raw.get("export_hf_dir"),
         ),
         logging=LoggingConfig(
             tracker=log_raw.get("tracker"),
@@ -402,34 +430,38 @@ def _dict_to_config(raw: dict) -> Config:
             run_name=str(log_raw.get("run_name", "run")),
             mlflow_tracking_uri=log_raw.get("mlflow_tracking_uri"),
             log_gpu_every_n_steps=int(log_raw.get("log_gpu_every_n_steps", 10)),
+            ray_report_every_n_steps=int(log_raw.get("ray_report_every_n_steps", 50)),
             tags=list(log_raw.get("tags", []) or []),
             group=log_raw.get("group"),
         ),
         inference=InferenceConfig(
+            backend=str(infer_raw.get("backend", "auto")),
             max_new_tokens=int(infer_raw.get("max_new_tokens", 512)),
             temperature=float(infer_raw.get("temperature", 1.0)),
             top_p=float(infer_raw.get("top_p", 0.9)),
             top_k=int(infer_raw.get("top_k", 50)),
             do_sample=bool(infer_raw.get("do_sample", True)),
-            batch_size=int(infer_raw.get("batch_size", 1)),
-            kv_cache=str(infer_raw.get("kv_cache", "static")),
+            repetition_penalty=float(infer_raw.get("repetition_penalty", 1.0)),
+            stop=list(infer_raw.get("stop", []) or []),
+            seed=(None if infer_raw.get("seed") is None else int(infer_raw["seed"])),
+            chat_template=bool(infer_raw.get("chat_template", True)),
+            system_prompt=infer_raw.get("system_prompt"),
+            batch_size=int(infer_raw.get("batch_size", 8)),
             device=str(infer_raw.get("device", "auto")),
-            torch_compile=bool(infer_raw.get("torch_compile", False)),
-            turboquant=TurboQuantConfig(
-                enabled=bool(tq_raw.get("enabled", False)),
-                key_bits=int(tq_raw.get("key_bits", 4)),
-                value_bits=int(tq_raw.get("value_bits", 2)),
-                residual_window=int(tq_raw.get("residual_window", 128)),
-                protected_layers=int(tq_raw.get("protected_layers", 2)),
-            ),
-            speculative=SpeculativeConfig(
-                enabled=bool(spec_raw.get("enabled", False)),
-                draft_model_name=str(spec_raw.get("draft_model_name", "")),
-                num_draft_tokens=int(spec_raw.get("num_draft_tokens", 5)),
+            vllm=VLLMConfig(
+                tensor_parallel_size=int(vllm_raw.get("tensor_parallel_size", 1)),
+                gpu_memory_utilization=float(vllm_raw.get("gpu_memory_utilization", 0.9)),
+                max_model_len=(None if vllm_raw.get("max_model_len") is None
+                               else int(vllm_raw["max_model_len"])),
+                enable_prefix_caching=bool(vllm_raw.get("enable_prefix_caching", True)),
+                kv_cache_dtype=str(vllm_raw.get("kv_cache_dtype", "auto")),
+                enforce_eager=bool(vllm_raw.get("enforce_eager", False)),
+                engine_kwargs=dict(vllm_raw.get("engine_kwargs", {}) or {}),
             ),
         ),
         evaluation=EvaluationConfig(
             enabled=bool(eval_raw.get("enabled", False)),
+            offload_optimizer=bool(eval_raw.get("offload_optimizer", True)),
             validation=ValidationConfig(
                 dataset=str(val_raw.get("dataset", "validation")),
                 every_n_steps=int(val_raw.get("every_n_steps", 500)),
@@ -455,14 +487,37 @@ def _dict_to_config(raw: dict) -> Config:
                 cpu=bool(metrics_raw.get("cpu", True)),
                 cuda_memory=bool(metrics_raw.get("cuda_memory", True)),
                 throughput=bool(metrics_raw.get("throughput", True)),
-                peak_tflops_per_gpu=float(metrics_raw.get("peak_tflops_per_gpu", 312.0)),
                 throughput_window=int(metrics_raw.get("throughput_window", 50)),
                 throughput_warmup=int(metrics_raw.get("throughput_warmup", 5)),
             ),
         ),
     )
 
+def _absolutize_paths(cfg: Config) -> Config:
+    """
+    Resolve relative filesystem paths against the directory the command runs
+    in. Ray Train workers start in their own per-run directory, so a relative
+    ``checkpoint.save_dir`` or ``data.tokenized_path`` would otherwise point
+    somewhere else on the workers. ``model.name`` is resolved only when it is
+    an existing local directory (Hub ids are left alone); URIs are untouched.
+    """
+    def fix(v: Optional[str]) -> Optional[str]:
+        if not v or "://" in v or os.path.isabs(v):
+            return v
+        return os.path.abspath(os.path.expanduser(v))
+
+    d = cfg.data
+    for key in ("path", "train_path", "val_path", "tokenized_path", "val_tokenized_path", "cache_dir"):
+        setattr(d, key, fix(getattr(d, key)))
+    cfg.checkpoint.save_dir = fix(cfg.checkpoint.save_dir)
+    cfg.checkpoint.export_hf_dir = fix(cfg.checkpoint.export_hf_dir)
+    name = cfg.model.name
+    if name and not os.path.isabs(name) and os.path.isdir(os.path.expanduser(name)):
+        cfg.model.name = os.path.abspath(os.path.expanduser(name))
+    return cfg
+
+
 def load_config(path: str) -> Config:
     with open(path) as f:
         raw = yaml.safe_load(f) or {}
-    return _dict_to_config(raw)
+    return _absolutize_paths(_dict_to_config(raw))

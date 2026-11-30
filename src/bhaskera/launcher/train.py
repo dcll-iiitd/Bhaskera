@@ -7,7 +7,6 @@ from __future__ import annotations
 import argparse
 import logging
 import os
-import subprocess
 
 import ray
 import ray.data
@@ -104,31 +103,21 @@ def main() -> None:
 
 
 def _init_ray(monitoring) -> None:
+    """Join RAY_ADDRESS if set, else a private local instance (see launcher/ray_utils.py)."""
+    from bhaskera.launcher.ray_utils import start_or_join_ray
     if ray.is_initialized():
         return
-
-    slurm_address = os.environ.get("RAY_ADDRESS")
-
-    if slurm_address:
-        logger.info(f"Connecting to Ray cluster at {slurm_address}")
-        ray.init(address=slurm_address)
+    kw = monitoring.ray_init_kwargs()
+    if os.environ.get("RAY_ADDRESS"):
+        start_or_join_ray()
     else:
-        logger.info("Stopping any stale Ray session...")
-        subprocess.run(["ray", "stop", "--force"], capture_output=True)
-
-        for var in ("RAY_ADDRESS", "RAY_HEAD_SERVICE_HOST", "RAY_HEAD_SERVICE_PORT"):
-            os.environ.pop(var, None)
-
         n_gpus = _count_gpus()
-        logger.info(f"Starting local Ray cluster ({n_gpus} GPU(s))")
-
-        init_kwargs = {
-            "num_cpus": os.cpu_count(),
-            "num_gpus": n_gpus,
-        }
-        init_kwargs.update(monitoring.ray_init_kwargs())
-        ray.init(**init_kwargs)
-
+        logger.info(f"Starting a private local Ray instance ({n_gpus} GPU(s))")
+        start_or_join_ray(num_cpus=os.cpu_count(), num_gpus=n_gpus,
+                          include_dashboard=bool(kw.get("include_dashboard")),
+                          dashboard_host=kw.get("dashboard_host") or "127.0.0.1",
+                          dashboard_port=kw.get("dashboard_port"),
+                          metrics_export_port=kw.get("_metrics_export_port"))
     logger.info(f"Ray resources: {ray.available_resources()}")
 
 

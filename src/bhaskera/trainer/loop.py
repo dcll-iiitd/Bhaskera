@@ -52,7 +52,7 @@ from .eval_lifecycle import (
     cursor_to_checkpoint_metadata,
     _skip_torch_batches,
 )
-from .moe import compute_expert_utilization, extract_aux_loss
+from .moe import RouterLogitsCollector, compute_expert_utilization, extract_aux_loss
 from .optim import build_optimizer, build_scheduler
 from .precision import resolve_autocast_dtype
 from bhaskera.evaluation import Evaluator
@@ -63,6 +63,13 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # FSDP2 + DDP gradient-sync helper
 # ---------------------------------------------------------------------------
+
+def _causal_lm_ce(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    """Mean next-token CE over non-ignored labels (same as HF ForCausalLMLoss)."""
+    shift_logits = logits[..., :-1, :].reshape(-1, logits.shape[-1]).float()
+    shift_labels = labels[..., 1:].reshape(-1).to(shift_logits.device)
+    return torch.nn.functional.cross_entropy(shift_logits, shift_labels, ignore_index=-100)
+
 
 def _set_grad_sync(model: torch.nn.Module, enabled: bool) -> None:
     """
@@ -201,25 +208,16 @@ def train(
 
     best_ckpts: list[tuple[float, str]] = []
 
-    # ── Throughput / MFU tracker ────────────────────────────────────
+    # ── Throughput tracker ──────────────────────────────────────────
     metrics_cfg = getattr(getattr(cfg, "monitoring", None), "metrics", None)
     throughput_on = bool(getattr(metrics_cfg, "throughput", True)) if metrics_cfg else True
-    peak_tflops = float(getattr(metrics_cfg, "peak_tflops_per_gpu", 312.0)) if metrics_cfg else 312.0
-
     total_params = sum(p.numel() for p in model.parameters())
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    params_for_flops = total_params or trainable_params
 
     throughput = ThroughputTracker(
-        params_for_flops=params_for_flops,
         world_size=max(1, int(world_size)),
-        peak_flops_per_gpu=peak_tflops * 1e12,
         window=int(getattr(metrics_cfg, "throughput_window", 50)) if metrics_cfg else 50,
         warmup_steps=int(getattr(metrics_cfg, "throughput_warmup", 5)) if metrics_cfg else 5,
-        is_peft=getattr(cfg.lora, "enabled", False),
-        activation_checkpointing=getattr(train_cfg, "gradient_checkpointing", False),
-        num_layers=getattr(profile, "num_hidden_layers", 0),
-        hidden_size=getattr(profile, "hidden_size", 0),
     ) if throughput_on else None
 
     if tracker:
@@ -260,15 +258,46 @@ def train(
         if step >= train_cfg.max_steps:
             break
 
+    if getattr(ckpt_cfg, "export_hf", False):
+        # Collective (FSDP all-gathers): every rank calls, rank 0 writes.
+        import os as _os
+
+        from bhaskera.serving import export_hf
+        out = ckpt_cfg.export_hf_dir or _os.path.join(ckpt_cfg.save_dir, "hf_final")
+        export_hf(model, out, source=cfg.model.name)
+
     if tracker:
         tracker.finish()
     if rank == 0:
+        if step == 0:
+            logger.warning("Training finished without a single optimizer step — see the warnings above.")
         logger.info("Training complete.")
 
 
 # ---------------------------------------------------------------------------
 # Single epoch
 # ---------------------------------------------------------------------------
+
+def _resolve_packed_mode(model, cfg, device) -> str:
+    """Pick (and verify) how packed documents are kept apart in attention."""
+    # What the model actually runs, not what was requested (they can differ).
+    attn = str(getattr(getattr(model, "config", None), "_attn_implementation", None)
+               or getattr(cfg.model, "attn_impl", "") or "").lower()
+    if not attn.startswith("flash"):
+        logger.info("Packing: attn_impl is not flash-attention — using the 4-D block-diagonal mask "
+                    "(O(seq_len^2) memory; prefer flash_attention_2 for long context)")
+        return "mask4d"
+    from bhaskera.trainer.packing import verify_packed_attention
+    mode = verify_packed_attention(model, device)
+    if mode is None:
+        raise RuntimeError(
+            "data.pack_sequences with flash-attention: this model does not keep packed "
+            "documents isolated under varlen attention (probe failed), and FA2 cannot take "
+            "the 4-D block mask. Use model.attn_impl: sdpa, or disable pack_sequences.")
+    logger.info(f"Packing: padding-free varlen flash-attention verified (mode={mode}); "
+                "packed rows are flattened, no attention mask is built")
+    return mode
+
 
 def _run_epoch(
     *,
@@ -309,6 +338,26 @@ def _run_epoch(
         and getattr(moe_cfg, "log_expert_utilization", True)
     )
     expert_log_every = getattr(moe_cfg, "log_every_n_steps", 10) if moe_cfg else 10
+    want_aux = bool(profile.is_moe and profile.has_aux_loss)
+    # One collector per model (hooks must not be re-registered each epoch).
+    router_collector = getattr(model, "_bhaskera_router_collector", None)
+    if router_collector is None and want_aux and profile.router_module_names:
+        router_collector = RouterLogitsCollector(model, profile)
+        if router_collector.num_routers == 0:
+            router_collector = None
+        else:
+            model._bhaskera_router_collector = router_collector
+            logger.info(f"MoE: capturing router logits from {router_collector.num_routers} "
+                        "router modules via hooks (output_router_logits not requested)")
+
+    # Packed batches: padding-free varlen attention when the model verifiably
+    # honours it (flash-attention), else the O(S^2) 4-D block mask (SDPA).
+    packed_mode = None
+    if getattr(cfg.data, "pack_sequences", False):
+        packed_mode = getattr(model, "_bhaskera_packed_mode", None)
+        if packed_mode is None:
+            packed_mode = _resolve_packed_mode(model, cfg, device)
+            model._bhaskera_packed_mode = packed_mode
 
     metrics_cfg = getattr(getattr(cfg, "monitoring", None), "metrics", None)
     sys_every = int(getattr(metrics_cfg, "system_every_n_steps", 10)) if metrics_cfg else 10
@@ -367,7 +416,6 @@ def _run_epoch(
     window_hardware_tokens = 0
     window_tokens = 0
     window_samples = 0
-    window_seq_len = 0
 
     optimizer.zero_grad(set_to_none=True)
 
@@ -384,7 +432,6 @@ def _run_epoch(
         window_hardware_tokens = 0
         window_tokens = 0
         window_samples = 0
-        window_seq_len = 0
 
         # ── Gradient accumulation loop ───────────────────────────────
         # ── Gradient accumulation loop ───────────────────────────────
@@ -397,6 +444,7 @@ def _run_epoch(
 
             input_ids = batch["input_ids"]
             attention_mask = batch["attention_mask"]
+            token_mask = attention_mask          # 2-D; survives the packed 4-D rebuild below
             labels = batch["labels"]
 
             # 1. EXTRACT NEW PACKING TENSORS
@@ -407,9 +455,11 @@ def _run_epoch(
                 _bs  = int(input_ids.size(0))
                 _seq = int(input_ids.size(1))
                 window_hardware_tokens += int(input_ids.numel())
-                window_tokens += int(attention_mask.sum().item())
+                # Kept on device: an .item() here is a host sync on every
+                # micro-step, which stalls the CPU from queueing the next
+                # forward. Materialised once per optimizer step below.
+                window_tokens = window_tokens + attention_mask.sum()
                 window_samples += _bs
-                window_seq_len = _seq
                 _step_samples_consumed += _bs
                 _step_tokens_consumed  += _bs * _seq
             except Exception:
@@ -428,30 +478,28 @@ def _run_epoch(
                 # 2. DYNAMICALLY HANDLE SDPA vs FLASH ATTENTION 2
                 is_packed = seq_idx is not None and getattr(cfg.data, "pack_sequences", False)
 
-                if is_packed:
-                    # NOTE: we deliberately do NOT special-case
-                    # attn_impl == "flash_attention_2" here by setting
-                    # attention_mask = None. That relies on the model's
-                    # internal FA2 path auto-deriving document boundaries
-                    # from position_ids resets (transformers'
-                    # _flash_attention_forward helper does this), but this
-                    # model is loaded with trust_remote_code=True — its
-                    # remote modeling code is not guaranteed to route
-                    # through that shared helper. If it doesn't, this fails
-                    # silently: no crash, just standard causal attention
-                    # across the whole packed row, i.e. documents bleed
-                    # into each other. So for every backend we build the
-                    # explicit 4D block-diagonal mask, which SDPA accepts
-                    # natively and which correctly isolates documents
-                    # regardless of what the remote code does internally.
-                    #
-                    # If FA2 + packing throughput matters, wire up
-                    # prepare_flash_attention_varlen (trainer/packing.py)
-                    # instead — but only after confirming the remote
-                    # model's forward() signature actually accepts
-                    # cu_seq_lens_q/cu_seq_lens_k/max_length_q/max_length_q.
-                    from bhaskera.trainer.packing import build_4d_attention_mask
+                varlen_kw: dict = {}
+                kernel_ctx = contextlib.nullcontext()
+                if is_packed and packed_mode in ("kwargs", "position_ids", "kernel"):
+                    from bhaskera.trainer.packing import flatten_packed_batch, varlen_kwargs
+                    input_ids, labels, position_ids, cu, max_len = flatten_packed_batch(
+                        input_ids, labels, position_ids, seq_idx)
+                    attention_mask = None
+                    token_mask = torch.ones_like(input_ids)
+                    if packed_mode == "kwargs":
+                        varlen_kw = varlen_kwargs(cu, max_len)
+                    elif packed_mode == "kernel":
+                        from bhaskera.trainer.packing import varlen_context
+                        kernel_ctx = varlen_context(cu, max_len, input_ids.shape[1])
+                elif is_packed:
+                    # Non-flash attention (SDPA/eager): an explicit 4-D
+                    # block-diagonal mask isolates documents whatever the
+                    # modeling code does internally. O(seq_len^2) memory —
+                    # the varlen branch above is the long-context path.
+                    from bhaskera.trainer.packing import (
+                        build_4d_attention_mask, mask_document_starts)
                     attention_mask = build_4d_attention_mask(seq_idx, autocast_dtype)
+                    labels = mask_document_starts(labels, seq_idx, position_ids)
 
                 # 3. BUILD FORWARD KWARGS
                 forward_kwargs = dict(
@@ -465,20 +513,53 @@ def _run_epoch(
 
                 if position_ids is not None:
                     forward_kwargs["position_ids"] = position_ids
+                forward_kwargs.update(varlen_kw)
 
-                if profile.is_moe and profile.has_aux_loss:
+                # Router logits come from hooks on the routers (see
+                # RouterLogitsCollector) rather than output_router_logits,
+                # which only remains the fallback when no router module was
+                # detected structurally.
+                if want_aux and router_collector is None:
                     forward_kwargs["output_router_logits"] = True
+                capture = (router_collector.capture() if want_aux and router_collector
+                           else contextlib.nullcontext())
 
-                out = model(**forward_kwargs)
-                main_loss = out.loss
-                aux_loss = extract_aux_loss(out, profile)
+                kernel_ctx.__enter__()      # held through backward: AC recomputes attention there
+                with capture:
+                    if profile.fused_ce:
+                        # The model skips its own loss (labels=None) and the
+                        # fused LM head returns the mean CE in place of
+                        # logits; see models/fused_ce.py.
+                        from bhaskera.models.fused_ce import labels_for
+                        forward_kwargs["labels"] = None
+                        with labels_for(model, labels):
+                            out = model(**forward_kwargs)
+                        main_loss = out.logits
+                    elif forward_kwargs.get("output_router_logits"):
+                        # HF MoE heads fold router_aux_loss_coef * aux_loss
+                        # into out.loss when labels are given, and the loop
+                        # adds moe.aux_loss_weight * aux_loss on top — the
+                        # aux term was counted twice. Compute pure CE here
+                        # so moe.aux_loss_weight is the only coefficient.
+                        forward_kwargs["labels"] = None
+                        out = model(**forward_kwargs)
+                        main_loss = _causal_lm_ce(out.logits, labels)
+                    else:
+                        out = model(**forward_kwargs)
+                        main_loss = out.loss
+                router_out = router_collector.as_output() if (want_aux and router_collector) else out
+                aux_loss = (extract_aux_loss(router_out, profile, token_mask=token_mask)
+                            if want_aux else None)
 
                 if aux_loss is not None:
                     total_loss = (main_loss + aux_loss_weight * aux_loss) / grad_accum
                 else:
                     total_loss = main_loss / grad_accum
 
-                total_loss.backward()
+                try:
+                    total_loss.backward()
+                finally:
+                    kernel_ctx.__exit__(None, None, None)
 
             micro_losses.append(main_loss.detach())
             if aux_loss is not None:
@@ -493,12 +574,21 @@ def _run_epoch(
         grad_clip = getattr(train_cfg, "grad_clip", None) or getattr(train_cfg, "max_grad_norm", 1.0)
 
         if hasattr(model, "clip_grad_norm_"):
-            grad_norm = model.clip_grad_norm_(grad_clip).item()
+            total_norm = model.clip_grad_norm_(grad_clip)
         else:
-            grad_norm = torch.nn.utils.clip_grad_norm_(
+            total_norm = torch.nn.utils.clip_grad_norm_(
                 (p for p in model.parameters() if p.requires_grad),
                 grad_clip,
-            ).item()
+            )
+        # Under FSDP2 the norm is a DTensor. torch <= 2.9 returns it still
+        # *partial* (one rank's shard of the sum of squares), so .item() read
+        # a per-rank value ~sqrt(world_size) too small — and the non-finite
+        # check below only saw that rank. full_tensor() reduces it (a no-op
+        # on versions that already return it replicated). Clipping itself
+        # was always correct: torch reduces before computing the coefficient.
+        if hasattr(total_norm, "full_tensor"):
+            total_norm = total_norm.full_tensor()
+        grad_norm = total_norm.item()
 
         if not math.isfinite(grad_norm):
             logger.warning(
@@ -510,7 +600,7 @@ def _run_epoch(
                 tracker.log({"train/non_finite_grad": 1.0}, step=step)
             # Reset the throughput clock so this skipped step's wall-time
             # (which includes the full backward) does not inflate the next
-            # valid step's dt and crash the MFU calculation.
+            # valid step's dt and understate throughput.
             if throughput is not None:
                 throughput.reset_step_clock()
             continue
@@ -520,6 +610,8 @@ def _run_epoch(
         optimizer.zero_grad(set_to_none=True)
 
         window_loss = torch.stack(micro_losses).mean().item()
+        if isinstance(window_tokens, torch.Tensor):
+            window_tokens = int(window_tokens.item())
         window_aux = (
             torch.stack(micro_aux_losses).mean().item()
             if micro_aux_losses
@@ -558,25 +650,16 @@ def _run_epoch(
         # ── Throughput ──────────────────────────────────────────────
         throughput_metrics: dict[str, float] = {}
         if throughput is not None:
-            throughput_metrics = throughput.step(
-                local_tokens_in_step=window_hardware_tokens,
-                local_samples_in_step=window_samples,
-                seq_len=window_seq_len,
-            )
+            # Sum over ranks: each rank sees a different number of real tokens
+            # (padding and packing differ per shard), so rank 0 × world_size
+            # would only estimate the global rate.
+            _counts = torch.tensor([int(window_tokens), window_hardware_tokens, window_samples],
+                                   dtype=torch.int64, device=device)
+            if world_size > 1 and torch.distributed.is_available() and torch.distributed.is_initialized():
+                torch.distributed.all_reduce(_counts)
+            _t, _p, _n = (int(x) for x in _counts.tolist())
+            throughput_metrics = throughput.step(tokens=_t, padded_tokens=_p, samples=_n)
 
-            if "throughput/tokens_per_sec_global" in throughput_metrics:
-                global_tps = throughput_metrics.get("throughput/tokens_per_sec_global", 0.0)
-                mfu = throughput_metrics.get("throughput/mfu_pct", 0.0)
-
-                ratio = window_tokens / window_hardware_tokens if window_hardware_tokens > 0 else 1.0
-                useful_global_tps = global_tps * ratio
-                padding_pct = (1.0 - ratio) * 100.0
-
-                print(
-                    f"Step {step} | HW Tok/s: {global_tps:,.0f} | "
-                    f"Useful Tok/s: {useful_global_tps:,.0f} | "
-                    f"Pad Waste: {padding_pct:.1f}% | HW MFU: {mfu:.2f}%"
-                )
 
         # ── Logging ────────────────────────────────────────────────
         if rank == 0:
@@ -584,10 +667,14 @@ def _run_epoch(
                 f"[epoch {epoch}][step {step}] loss={window_loss:.4f} "
                 f"lr={lr:.2e} grad_norm={grad_norm:.4f}"
             )
+            if profile.is_moe:
+                msg += f" aux={window_aux:.4f}"
             if "throughput/tokens_per_sec_global" in throughput_metrics:
                 msg += f" tok/s={throughput_metrics['throughput/tokens_per_sec_global']:.0f}"
-            if "throughput/mfu_pct" in throughput_metrics:
-                msg += f" MFU={throughput_metrics['throughput/mfu_pct']:.1f}%"
+            if throughput_metrics.get("throughput/padding_pct", 0.0) >= 0.5:
+                msg += f" pad={throughput_metrics['throughput/padding_pct']:.0f}%"
+            if device.type == "cuda":   # allocator counter, no device sync
+                msg += f" peak_mem={torch.cuda.max_memory_allocated(device) / 2**30:.1f}GiB"
             logger.info(msg)
 
         metrics: dict[str, float] = {
@@ -606,20 +693,21 @@ def _run_epoch(
 
         if tracker:
             if log_expert_util and step % expert_log_every == 0:
-                metrics.update(compute_expert_utilization(out, profile))
-            tracker.log(metrics, step=step)
+                metrics.update(compute_expert_utilization(router_out, profile))
 
+            # System metrics ride in the same report: with the Ray tracker
+            # every tracker.log() is a ray.train.report(), and a second
+            # report on the same step was a visible stall every
+            # system_every_n_steps.
             if sys_on and sys_every > 0 and step % sys_every == 0:
-                sysm: dict[str, float] = {}
-                sysm.update(system_stats(
+                metrics.update(system_stats(
                     gpu=bool(getattr(metrics_cfg, "gpu", True)) if metrics_cfg else True,
                     cpu=bool(getattr(metrics_cfg, "cpu", True)) if metrics_cfg else True,
                 ))
                 if cuda_every > 0 and step % cuda_every == 0:
                     if not metrics_cfg or getattr(metrics_cfg, "cuda_memory", True):
-                        sysm.update(cuda_memory_stats(device))
-                if sysm:
-                    tracker.log(sysm, step=step)
+                        metrics.update(cuda_memory_stats(device))
+            tracker.log(metrics, step=step)
 
         # ── Evaluation & Benchmarking (+ checkpoint, if it overlaps) ──
         ran_eval = False
@@ -738,6 +826,13 @@ def _run_epoch(
             throughput.reset_step_clock()
 
     if epoch_steps == 0:
+        if rank == 0:
+            logger.warning(
+                f"[epoch {epoch}] produced no optimizer step: each GPU's share of the data "
+                f"is smaller than batch_size x grad_accum ({train_cfg.batch_size} x {grad_accum} rows; "
+                "packed rows count once; an incomplete last window is skipped). Use more data, a smaller "
+                "batch_size / grad_accum, "
+                "fewer GPUs, or more epochs.")
         return step, best_ckpts, _step_samples_consumed, _step_tokens_consumed
 
     avg_loss = epoch_loss / epoch_steps

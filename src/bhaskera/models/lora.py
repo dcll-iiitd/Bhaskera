@@ -99,6 +99,36 @@ def apply_lora(model: nn.Module, cfg, profile: ModelProfile) -> nn.Module:
     if target_modules is not None:
         peft_kwargs["target_modules"] = target_modules
 
+    # PEFT matches target names by suffix anywhere in the tree, so a target
+    # like "gate_proj" (auto-discovered from a decoder layer) also matches
+    # every per-expert gate_proj — LoRA silently landed on all N experts x
+    # L layers even with include_experts=false. Exclude expert containers
+    # structurally unless experts were explicitly requested. (Fused experts
+    # have no per-expert Linears, so this only matters on the native path.)
+    if profile.is_moe and profile.expert_modules and not getattr(cfg.lora, "include_experts", False):
+        from bhaskera.introspect import _EXPERT_LEAF_NAMES
+        alt = "|".join(sorted(_EXPERT_LEAF_NAMES))
+        peft_kwargs["exclude_modules"] = rf".*\.({alt})\.\d+\..*"
+
+    # Stacked (transformers>=5) experts: PEFT rewrites bare names such as
+    # "down_proj" into *parameter* targets on the 3-D expert tensors for MoE
+    # model types it knows (re-creating 4.x's LoRA-on-every-expert). Without
+    # include_experts, name the Linear modules outside expert containers by
+    # full path instead; exact module paths are never converted.
+    if (profile.is_moe and getattr(profile, "stacked_expert_containers", 0)
+            and not getattr(cfg.lora, "include_experts", False) and target_modules):
+        from bhaskera.introspect import _EXPERT_LEAF_NAMES
+        wanted = set(target_modules)
+        exact = [
+            n for n, m in model.named_modules()
+            if isinstance(m, nn.Linear) and n.rsplit(".", 1)[-1] in wanted
+            and not any(part.lower() in _EXPERT_LEAF_NAMES for part in n.split(".")[:-1])
+        ]
+        if exact:
+            peft_kwargs["target_modules"] = exact
+            logger.info(f"LoRA: {len(exact)} Linear modules targeted by exact path "
+                        "(stacked experts left untouched; lora.include_experts=false)")
+
     modules_to_save = getattr(cfg.lora, "modules_to_save", [])
     if modules_to_save:
         peft_kwargs["modules_to_save"] = list(modules_to_save)
@@ -149,16 +179,25 @@ def apply_lora(model: nn.Module, cfg, profile: ModelProfile) -> nn.Module:
 
 
 def _freeze_router_weights(model: nn.Module, profile: ModelProfile) -> None:
-    """Freeze all gate/router parameters to prevent MoE routing collapse."""
+    """
+    Freeze all gate/router parameters to prevent MoE routing collapse.
+
+    Matches the structurally detected router module paths only. The old
+    fallback substring test (`"gate" in name`) also froze every
+    `gate_proj` LoRA adapter — dense MLPs and shared experts — which is
+    the same mis-classification the parent-scoped router detection in
+    introspect.py exists to prevent.
+    """
     frozen = 0
-    router_kw = ("gate", "router", "switch", "gating")
-    for pname, param in model.named_parameters():
-        is_router = any(r in pname for r in profile.router_module_names)
-        if not is_router:
-            is_router = any(kw in pname.lower() for kw in router_kw)
-        if is_router and param.requires_grad:
-            param.requires_grad_(False)
-            frozen += 1
+    routers = tuple(profile.router_module_names)
+    for mname, module in model.named_modules():
+        # PEFT prefixes paths with "base_model.model."; match on suffix.
+        if not any(mname == r or mname.endswith("." + r) for r in routers):
+            continue
+        for param in module.parameters():
+            if param.requires_grad:
+                param.requires_grad_(False)
+                frozen += 1
     if frozen:
         logger.info(f"Froze {frozen} router/gate parameter tensors")
 

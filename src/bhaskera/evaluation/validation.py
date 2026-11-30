@@ -194,7 +194,7 @@ def run_distributed_validation(
                 shift_labels = labels[:, 1:].contiguous()
 
                 loss = _chunked_causal_lm_loss(
-                    logits_fn=lambda s, e: shift_logits[:, s:e, :],
+                    logits_fn=lambda s, e, _l=shift_logits: _l[:, s:e, :],
                     labels=shift_labels,
                     chunk_seq_len=LOSS_CHUNK_SEQ_LEN,
                 )

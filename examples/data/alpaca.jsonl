@@ -1,0 +1,8 @@
+{"instruction": "Classify the sentiment of the sentence.", "input": "The film was a delight from start to finish.", "output": "Positive"}
+{"instruction": "Rewrite the sentence in the passive voice.", "input": "The committee approved the budget.", "output": "The budget was approved by the committee."}
+{"instruction": "List the first five even numbers.", "input": "", "output": "2, 4, 6, 8, 10"}
+{"instruction": "Give a one-word synonym.", "input": "happy", "output": "Joyful"}
+{"instruction": "Compute the area of a rectangle.", "input": "width 4 cm, height 6 cm", "output": "24 cm²"}
+{"instruction": "Explain the acronym.", "input": "CPU", "output": "Central Processing Unit — the processor that executes a computer's instructions."}
+{"instruction": "Suggest a title for a blog post.", "input": "A guide to keeping houseplants alive in winter", "output": "Winter-Proof Your Houseplants: A Practical Guide"}
+{"instruction": "Correct the spelling.", "input": "recieve", "output": "receive"}

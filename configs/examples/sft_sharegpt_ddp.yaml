@@ -1,0 +1,17 @@
+# LoRA on ShareGPT conversations with DDP (a full model copy per GPU).
+model:
+  name: Qwen/Qwen2.5-0.5B-Instruct
+data:
+  name: local
+  format: sharegpt
+  train_path: examples/data/sharegpt.jsonl
+  pack_sequences: true
+lora:
+  enabled: true
+training:
+  batch_size: 1
+  grad_accum: 1
+  lr: 2.0e-4
+  max_steps: 100
+  distributed:
+    strategy: ddp

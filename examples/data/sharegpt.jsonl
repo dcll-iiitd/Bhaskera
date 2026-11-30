@@ -1,0 +1,8 @@
+{"conversations": [{"from": "human", "value": "How many continents are there?"}, {"from": "gpt", "value": "Seven: Africa, Antarctica, Asia, Australia, Europe, North America and South America."}]}
+{"conversations": [{"from": "system", "value": "You are a helpful coding assistant."}, {"from": "human", "value": "How do I read a file line by line in Python?"}, {"from": "gpt", "value": "```python\nwith open('data.txt') as f:\n    for line in f:\n        print(line.rstrip())\n```"}]}
+{"conversations": [{"from": "human", "value": "What is photosynthesis?"}, {"from": "gpt", "value": "The process by which plants use light, water and carbon dioxide to make glucose and release oxygen."}]}
+{"conversations": [{"from": "human", "value": "Recommend a sorting algorithm for nearly sorted data."}, {"from": "gpt", "value": "Insertion sort: it runs in close to linear time when only a few elements are out of place."}]}
+{"conversations": [{"from": "human", "value": "What does HTTP 404 mean?"}, {"from": "gpt", "value": "The server could not find the requested resource."}]}
+{"conversations": [{"from": "human", "value": "Give an example of a metaphor."}, {"from": "gpt", "value": "\"Time is a thief\" — it describes time as something that steals moments from us."}]}
+{"conversations": [{"from": "human", "value": "What is the boiling point of water at sea level?"}, {"from": "gpt", "value": "100 °C (212 °F)."}]}
+{"conversations": [{"from": "human", "value": "Define overfitting."}, {"from": "gpt", "value": "When a model learns the training data, noise included, so well that it performs worse on new data."}]}

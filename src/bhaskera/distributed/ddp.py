@@ -27,7 +27,12 @@ def wrap_ddp(model: nn.Module, cfg, local_rank: int, profile: ModelProfile) -> n
     # subset of params is touched on every forward pass. Dense models
     # use the configured value (default False).
     find_unused = ddp_cfg.find_unused_parameters
-    if profile.is_moe and not find_unused:
+    # Fused experts (models/moe_fused.py) touch every expert weight on
+    # every step (grouped GEMM over all groups, zero-row groups included),
+    # so the unused-parameter scan — and the static_graph ban it implies —
+    # is only needed while some MoE block is still on its native forward
+    # (its per-expert modules are then listed in profile.expert_modules).
+    if profile.is_moe and profile.expert_modules and not find_unused:
         logger.warning(
             "MoE detected: forcing find_unused_parameters=True for DDP "
             "(not all expert params are used every forward pass)."
@@ -59,7 +64,7 @@ def wrap_ddp(model: nn.Module, cfg, local_rank: int, profile: ModelProfile) -> n
         )
         logger.info(
             "DDP: activation checkpointing applied "
-            f"({'per-expert' if profile.is_moe else 'per-decoder-layer'})"
+            "(per-decoder-layer)"
         )
 
     # ── Move and wrap ───────────────────────────────────────────────

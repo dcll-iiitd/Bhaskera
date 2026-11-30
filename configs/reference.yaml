@@ -1,0 +1,169 @@
+# =============================================================================
+# Bhaskera configuration reference — every key, its default and what it does.
+#
+# Copy the sections you need into your own file; anything you leave out takes
+# the default shown here. Unknown keys are ignored. Relative paths are resolved
+# against the directory you run the command from. Schema: src/bhaskera/config.py
+# Ready-to-run examples: configs/examples/
+# =============================================================================
+
+plugins:
+  optimizers: []                        # modules that register optimizer plugins, e.g.
+                                        # ["bhaskera.plugins.optimizers.muon"] or your own "my_pkg.my_opt"
+
+model:
+  name: tiiuae/falcon-7b                # Hugging Face Hub id OR a local directory with a HF-format checkpoint
+  dtype: bfloat16                       # bfloat16 | float16 | float32 | auto (checkpoint dtype)
+  attn_impl: null                       # flash_attention_2 | sdpa | eager | null (let transformers pick)
+                                        # packed long-context training needs flash_attention_2
+  trust_remote_code: false              # true for models that ship their own modeling code
+  use_liger_kernel: true                # Triton RMSNorm / RoPE / SwiGLU for model types Liger knows
+  quantization: none                    # none | qlora (4-bit NF4 base; requires strategy: ddp + bitsandbytes)
+  fused_linear_ce: true                 # LM head + cross-entropy in chunks: no [tokens x vocab] logits
+
+data:
+  name: ultrachat                       # ultrachat | openassistant | redpajama | local | local_cpt | custom @register
+  format: null                          # chatml | alpaca | sharegpt | custom @register_format
+  format_options: {}                    # e.g. {messages_field: messages}, {conversations_field: conversations, role_map: {...}}
+  path: null                            # local data: file, directory or glob (.jsonl / .json / .parquet)
+  train_path: null                      # local data: training split (takes precedence over path)
+  val_path: null                        # local data: validation split
+  seq_len: 2048                         # tokens per row (per GPU)
+  pack_sequences: false                 # SFT: pack whole conversations into rows, padding-free and isolated
+  is_cpt: false                         # pre-training: join documents with EOS, cut into full seq_len chunks
+  train_on_inputs: null                 # null = auto (false for SFT: loss on assistant tokens only; true for CPT)
+  cache_dir: ~/.cache/bhaskera/tokenized # where bhaskera-tokenize writes Parquet caches
+  tokenized_path: null                  # train from this cache (printed by bhaskera-tokenize)
+  val_tokenized_path: null              # validation cache
+  overwrite_cache: false                # re-tokenise even if a matching cache exists
+  tokenize_batch_size: 128
+  tokenize_compression: snappy          # snappy | zstd | none
+  num_workers: 4                        # Ray Data CPU workers for loading
+  prefetch_batches: 2
+  local_shuffle_buffer_multiplier: 10   # shuffle buffer = multiplier x batch_size
+
+lora:
+  enabled: false
+  r: 16
+  alpha: 32
+  dropout: 0.05
+  target_modules: ["auto"]              # "auto" = found structurally (attention + MLP projections); or explicit names
+  include_experts: false                # MoE: also put adapters on expert projections
+  freeze_router: true                   # MoE: keep router weights frozen
+  modules_to_save: []                   # modules trained in full alongside LoRA, e.g. [embed_tokens]
+
+moe:
+  expert_backend: auto                  # auto | grouped_mm | loop | native (the model's own expert loop)
+  aux_loss_weight: 0.01                 # Switch-style load-balancing loss coefficient
+  router_dtype: auto                    # auto | float32 (compute nn.Linear router logits in fp32)
+  freeze_router: true                   # parsed but not used — lora.freeze_router controls router freezing
+  log_expert_utilization: true          # expert load min / max / std, imbalance ratio
+  log_every_n_steps: 10
+  router_z_loss_weight: 0.001           # parsed but not used yet
+
+training:
+  batch_size: 2                         # micro-batch per GPU (rows)
+  grad_accum: 4                         # micro-batches per optimizer step
+  lr: 2.0e-4
+  weight_decay: 0.01                    # applied to >= 2-D tensors only
+  warmup_steps: 100                     # linear warm-up, then cosine decay to max_steps
+  max_steps: 1000
+  num_epochs: 1
+  max_grad_norm: 1.0                    # gradient clipping (grad_clip takes precedence when set)
+  grad_clip: 1.0
+  seed: 42
+  deterministic: false                  # torch deterministic algorithms (slower)
+  max_grad_skip_steps: 100              # parsed but not used yet; non-finite steps are always skipped
+  optimizer:
+    backend: default                    # default (fused AdamW, betas 0.9/0.95) | torch | plugin
+    class_name: null                    # backend: torch  -> any torch.optim class name, e.g. RAdam, Adafactor
+    name: null                          # backend: plugin -> registered plugin name: muon | ademamix | adan | lion | galore
+    kwargs: {}                          # passed to the optimizer; lr / weight_decay here override training.*
+  distributed:
+    strategy: fsdp                      # fsdp (FSDP2) | ddp
+    fsdp:
+      sharding_strategy: FULL_SHARD     # FULL_SHARD | SHARD_GRAD_OP (ZeRO-2 style); HYBRID_SHARD not implemented yet
+      transformer_layer_cls: []         # empty = decoder layer class found structurally
+      param_dtype: bfloat16
+      reduce_dtype: bfloat16            # float32 recommended for MoE
+      buffer_dtype: bfloat16
+      activation_checkpointing: true    # one checkpoint per decoder layer
+      shard_experts_individually: false # MoE: one FSDP unit per expert (rarely useful)
+      cpu_offload: false                # not implemented yet (warns)
+    ddp:
+      find_unused_parameters: false     # forced true for MoE models with native experts
+      gradient_as_bucket_view: true
+      broadcast_buffers: false
+      activation_checkpointing: false
+      static_graph: false
+
+checkpoint:
+  enabled: true
+  save_dir: ./checkpoints               # sharded DCP checkpoints: <save_dir>/step_XXXXXXX
+  save_interval: 1
+  save_interval_unit: epoch             # epoch | steps
+  keep_last_n: 2                        # retention by lowest average loss
+  export_hf: false                      # at the end, write a servable HF directory (vllm serve)
+  export_hf_dir: null                   # default <save_dir>/hf_final
+
+evaluation:
+  enabled: false
+  offload_optimizer: true               # move optimizer state to CPU during evaluation
+  validation:
+    dataset: validation
+    every_n_steps: 500
+    every_n_epochs: 1
+    metrics: [loss, perplexity]         # loss | perplexity | token_accuracy | custom @register_metric
+  benchmarks:
+    every_n_steps: 2000
+    every_n_epochs: 1
+    tasks: []                           # hellaswag | arc_easy | arc_challenge | custom @register_benchmark
+
+logging:
+  tracker: null                         # ray | mlflow | wandb | a list of these | none
+  project: bhaskera
+  run_name: run
+  tags: []
+  group: null
+  mlflow_tracking_uri: null             # default: SQLite store ~/mlflow-runs/mlflow.db (+ artifacts/); or http://server:5000
+  log_gpu_every_n_steps: 10
+  ray_report_every_n_steps: 50          # ray.train.report is a ~1 s collective; keep it sparse
+
+monitoring:
+  dashboard: true                       # Ray Dashboard
+  dashboard_host: 0.0.0.0
+  dashboard_port: 8265
+  metrics_export_port: 8080             # Prometheus endpoint exposed by Ray
+  metrics:
+    enabled: true
+    system_every_n_steps: 10            # NVML / host telemetry cadence
+    cuda_every_n_steps: 10
+    gpu: true
+    cpu: true
+    cuda_memory: true
+    throughput: true                    # real-token tok/s, padding share
+    throughput_window: 50
+    throughput_warmup: 5
+
+inference:                              # bhaskera-infer / InferenceEngine
+  backend: auto                         # auto (vLLM if installed + GPU, else HF generate) | vllm | hf
+  max_new_tokens: 512
+  temperature: 1.0
+  top_p: 0.9
+  top_k: 50                             # <= 0 disables
+  do_sample: true                       # false = greedy
+  repetition_penalty: 1.0
+  stop: []
+  seed: null
+  chat_template: true                   # wrap string prompts with the tokenizer's chat template
+  system_prompt: null
+  batch_size: 8                         # HF backend only
+  device: auto                          # HF backend only: auto | cuda:N | cpu | mps
+  vllm:
+    tensor_parallel_size: 1
+    gpu_memory_utilization: 0.9
+    max_model_len: null
+    enable_prefix_caching: true
+    kv_cache_dtype: auto                # fp8 halves KV-cache memory on Hopper
+    enforce_eager: false
+    engine_kwargs: {}                   # anything else vllm.LLM accepts, e.g. speculative_config

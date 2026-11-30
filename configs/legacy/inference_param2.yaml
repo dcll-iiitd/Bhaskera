@@ -1,0 +1,36 @@
+# bhaskera-infer — vLLM first, plain HF generate as fallback.
+#
+#   bhaskera-infer --config configs/inference.yaml --prompt "Explain attention."
+#   bhaskera-infer --config configs/inference.yaml --prompt-file prompts.txt   # batched
+#   bhaskera-infer --config configs/inference.yaml --backend hf --prompt "..." # force fallback
+#
+# model.name may be any HF id or local dir, including a bhaskera-export output.
+model:
+  name: bharatgenai/Param2-17B-A2.4B-Thinking
+  dtype: bfloat16
+  attn_impl: flash_attention_2     # HF fallback only; vLLM picks its own kernels
+  trust_remote_code: true
+
+inference:
+  backend: auto                    # auto: vLLM if importable + GPU, else HF | vllm | hf
+  max_new_tokens: 1024
+  temperature: 0.7
+  top_p: 0.9
+  top_k: 50                        # <= 0 disables
+  do_sample: true                  # false → greedy
+  repetition_penalty: 1.0
+  stop: []
+  seed: null
+  chat_template: true              # wrap string prompts as a user turn (tokenizer's template)
+  system_prompt: null
+  batch_size: 8                    # HF fallback micro-batch; vLLM schedules on its own
+  device: auto                     # HF fallback: auto (all GPUs) | cuda:N | cpu | mps
+  vllm:
+    tensor_parallel_size: 1
+    gpu_memory_utilization: 0.9
+    max_model_len: null            # default: model's max positions
+    enable_prefix_caching: true
+    kv_cache_dtype: auto           # fp8 halves KV memory on H100
+    enforce_eager: false           # true disables CUDA graphs (debugging)
+    engine_kwargs: {}              # any other vllm.LLM(...) arg, e.g.
+                                   #   speculative_config: {method: ngram, num_speculative_tokens: 4, prompt_lookup_max: 4}

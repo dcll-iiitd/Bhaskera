@@ -81,6 +81,74 @@ def _maybe_apply_liger_kernel(model: torch.nn.Module, cfg) -> bool:
     return True
 
 
+def _restore_buffer_precision(model: torch.nn.Module, name: str, under: list[str]) -> int:
+    """
+    Give persistent floating-point router buffers back their checkpoint dtype.
+
+    ``from_pretrained(dtype=bf16)`` casts every floating tensor,
+    buffers included, unless the model class lists them in
+    ``_keep_in_fp32_modules`` — remote-code models often don't. That
+    silently rounds state the model was trained to keep in fp32 (e.g. an
+    MoE router's expert-bias, which then flips near-tied top-k choices),
+    and makes exported checkpoints differ from the source. Buffers are
+    small and never FSDP-sharded, so restoring them is cheap and does not
+    touch FSDP2's uniform-param-dtype requirement. Scoped to modules under
+    ``under`` (the structurally detected routers): routing math is fp32 by
+    design, whereas an fp32 buffer elsewhere could promote bf16 activations
+    and break the next bf16 matmul. Returns the count fixed.
+    """
+    import json
+    import os
+
+    try:
+        from huggingface_hub import snapshot_download
+        from safetensors import safe_open
+        src = name if os.path.isdir(name) else snapshot_download(
+            name, allow_patterns=["*.safetensors.index.json"])
+        idx_path = os.path.join(src, "model.safetensors.index.json")
+        if os.path.exists(idx_path):
+            with open(idx_path) as f:
+                weight_map = json.load(f)["weight_map"]
+        elif os.path.exists(os.path.join(src, "model.safetensors")):
+            weight_map = None
+        else:
+            return 0
+    except Exception as e:  # offline / non-safetensors checkpoints: keep as loaded
+        logger.debug(f"buffer precision restore skipped: {e}")
+        return 0
+
+    fixed = 0
+    handles: dict = {}
+    roots = tuple(under)
+    for mname, mod in model.named_modules():
+        if not any(mname == r or mname.startswith(r + ".") for r in roots):
+            continue
+        skip = getattr(mod, "_non_persistent_buffers_set", set())
+        for bname, buf in list(mod.named_buffers(recurse=False)):
+            if buf is None or bname in skip or not buf.is_floating_point():
+                continue
+            key = f"{mname}.{bname}" if mname else bname
+            fname = (weight_map or {}).get(key, "model.safetensors" if weight_map is None else None)
+            if fname is None:
+                continue
+            try:
+                path = os.path.join(src, fname)
+                if not os.path.exists(path):
+                    path = snapshot_download(name, allow_patterns=[fname])
+                    path = os.path.join(path, fname)
+                h = handles.get(path) or handles.setdefault(path, safe_open(path, "pt"))
+                ref = h.get_tensor(key)
+            except Exception:
+                continue
+            if ref.dtype != buf.dtype and ref.shape == buf.shape:
+                mod._buffers[bname] = ref.to(buf.device)
+                fixed += 1
+    if fixed:
+        logger.info(f"Restored checkpoint dtype for {fixed} persistent buffers "
+                    "(cast by from_pretrained dtype)")
+    return fixed
+
+
 def build_model(cfg, device: torch.device) -> Tuple[torch.nn.Module, ModelProfile]:
     """
     Load model, introspect it, optionally apply LoRA.
@@ -101,7 +169,7 @@ def build_model(cfg, device: torch.device) -> Tuple[torch.nn.Module, ModelProfil
     kwargs: dict = dict(
         low_cpu_mem_usage=True,
         trust_remote_code=trust_remote_code,
-        torch_dtype=load_dtype,
+        dtype=load_dtype,
     )
     if cfg.model.attn_impl:
         kwargs["attn_implementation"] = cfg.model.attn_impl
@@ -110,9 +178,23 @@ def build_model(cfg, device: torch.device) -> Tuple[torch.nn.Module, ModelProfil
     if name in _CUSTOM_REGISTRY:
         model = _CUSTOM_REGISTRY[name](cfg, device)
     else:
+        # attn_implementation goes on the config as well as the kwarg:
+        # remote modeling code that declares only the legacy
+        # ``_supports_flash_attn_2`` is otherwise silently downgraded to SDPA
+        # by transformers' support check, while its own classes are picked
+        # from ``config._attn_implementation``.
+        cfg_kwargs = {"attn_implementation": cfg.model.attn_impl} if cfg.model.attn_impl else {}
+        # moe.expert_backend: native → transformers' per-expert eager loop for
+        # stacked-expert MoE (default there is its grouped_mm kernel).
+        if str(getattr(getattr(cfg, "moe", None), "expert_backend", "auto")).lower() == "native":
+            cfg_kwargs["experts_implementation"] = "eager"
+        from .remote_compat import honour_legacy_flags, restore_removed_helpers
+        if trust_remote_code:
+            restore_removed_helpers()
         model_config = AutoConfig.from_pretrained(
-            name, trust_remote_code=trust_remote_code
+            name, trust_remote_code=trust_remote_code, **cfg_kwargs
         )
+        honour_legacy_flags(model_config, trust_remote_code)
         # NOTE: we deliberately do NOT set max_position_embeddings nor
         # output_router_logits here.  Truncation to seq_len is the
         # tokenizer's job, and router logits are requested per-forward
@@ -127,11 +209,21 @@ def build_model(cfg, device: torch.device) -> Tuple[torch.nn.Module, ModelProfil
         model = AutoModelForCausalLM.from_pretrained(
             name, config=model_config, **kwargs
         )
+        if trust_remote_code:
+            from .remote_compat import restore_nonpersistent_buffers
+            restore_nonpersistent_buffers(model)
         if device.type != "cpu":
             model = model.to(device)
 
+    want_attn = getattr(cfg.model, "attn_impl", None)
+    got_attn = getattr(getattr(model, "config", None), "_attn_implementation", None)
+    if want_attn and got_attn and got_attn != want_attn:
+        logger.warning(f"model.attn_impl={want_attn!r} requested but the model runs {got_attn!r}")
+
     # ── Introspect (never hardcode layer classes) ───────────────────
     profile = introspect_model(model)
+    if profile.router_module_names and name not in _CUSTOM_REGISTRY:
+        _restore_buffer_precision(model, name, profile.router_module_names)
     if raw_dtype != "auto":
         profile.model_dtype = _DTYPE_MAP.get(raw_dtype, torch.bfloat16)
 
@@ -147,6 +239,15 @@ def build_model(cfg, device: torch.device) -> Tuple[torch.nn.Module, ModelProfil
     # Done BEFORE FSDP wrap (handled later by distributed.wrap_model)
     # so that sharding sees the final module classes.
     _maybe_apply_liger_kernel(model, cfg)
+
+    # ── Kernel substitution (architecture-agnostic, verified) ───────
+    # After Liger so the probe sees final module classes; before LoRA so
+    # PEFT never targets per-expert Linears that are about to be stacked.
+    if profile.is_moe:
+        from .moe_fused import apply_fused_moe
+        apply_fused_moe(model, cfg, profile)
+    from .fused_ce import maybe_enable_fused_ce
+    profile.fused_ce = maybe_enable_fused_ce(model, cfg)
 
     # ── LoRA ────────────────────────────────────────────────────────
     if cfg.lora.enabled:

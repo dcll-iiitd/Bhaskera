@@ -1,0 +1,12 @@
+model:
+  name: "Qwen/Qwen3-8B"
+  trust_remote_code: false
+data:
+  name: "ultrachat"
+  format: "chatml"
+  seq_len: 2048
+  cache_dir: "data/cache"
+  num_workers: 32
+  tokenize_batch_size: 128
+  tokenize_compression: "snappy"
+  prefetch_batches: 2

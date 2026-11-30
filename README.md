@@ -1,216 +1,360 @@
+<div align="center">
+
+<img src="docs/assets/bhaskera-banner.webp" alt="Bhaskera — the Sun radiating into networks of GPU servers" width="100%">
+
 # Bhaskera
 
-Ray-native distributed LLM training and inference framework.
+**Distributed fine-tuning for dense and Mixture-of-Experts LLMs in plain PyTorch**
 
-Bhaskera wraps PyTorch's FSDP2 / DDP, HuggingFace `transformers`, PEFT-based LoRA / QLoRA, and a persistent Ray Data tokenisation pipeline behind a YAML-driven CLI. It targets supervised fine-tuning and continual pre-training of dense and Mixture-of-Experts (MoE) causal language models on single-node and multi-node SLURM clusters, with built-in MLflow and Ray Dashboard observability.
+*From 64k-token packed SFT to vLLM serving — one YAML file, no model-specific code.*
 
-Version: `2.2.0` (Python `>=3.11`).
+[![Tests](https://github.com/dcll-iiitd/Bhaskera/actions/workflows/tests.yml/badge.svg)](https://github.com/dcll-iiitd/Bhaskera/actions/workflows/tests.yml)
+[![License](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
+[![Version](https://img.shields.io/badge/version-3.0.0-informational)](CHANGELOG.md)
+[![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](#installation)
+[![PyTorch](https://img.shields.io/badge/PyTorch-FSDP2%20%7C%20DDP-EE4C2C?logo=pytorch&logoColor=white)](docs/GUIDE.md)
+[![Transformers](https://img.shields.io/badge/%F0%9F%A4%97%20transformers-5.x-FFD21E)](docs/GUIDE.md#dependencies-and-validated-versions)
+[![vLLM](https://img.shields.io/badge/vLLM-serving%20%26%20weight%20sync-30A2FF)](docs/GUIDE.md#export-serving-and-rl-weight-sync)
+[![Benchmarked on](https://img.shields.io/badge/benchmarked%20on-NVIDIA%20H100-76B900?logo=nvidia&logoColor=white)](docs/BENCHMARKS.md)
 
-## What it does
+[Installation](#installation) · [Quick start](#quick-start) · [Models](#supported-models) · [Performance](#performance) · [Docs](#documentation) · [Changelog](CHANGELOG.md)
 
-- **Distributed training** with FSDP2 (`torch.distributed._composable.fsdp.fully_shard`) or DDP, selected per-run from YAML.
-- **MoE-aware sharding** — per-expert FSDP units, per-expert activation checkpointing, frozen routers, and Switch-Transformer-style auxiliary load-balancing loss computed from `router_logits`.
-- **LoRA fine-tuning** via PEFT, with strategy-gated dtype handling (cast to base dtype under FSDP2 to satisfy uniform-shard-init; fp32 master weights under DDP).
-- **QLoRA fine-tuning** — BitsAndBytes NF4 4-bit quantization of the base model with full-precision LoRA adapters. DDP-only (`model.quantization: qlora`). Fails fast with a clear error if FSDP is accidentally configured.
-- **Continual Pre-Training (CPT)** — `data.is_cpt: true` activates the continuous sequence-packing loader (`local_cpt`), which reads raw JSONL corpora and packs tokens into fixed-length chunks with no padding waste.
-- **Persistent tokenisation cache** — `bhaskera-tokenize` writes Parquet shards keyed by `(model_name, seq_len, dataset_name, format, format_options)`; training reads the cache directly.
-- **Pluggable chat formats** — built-in renderers for `chatml`, `alpaca`, `sharegpt`; custom formats register via `@register_format`.
-- **DCP-based sharded checkpointing** with atomic `.complete` sentinel, version-aware between PyTorch < 2.5 and ≥ 2.5.
-- **Architecture-agnostic introspection** (`bhaskera.introspect`) — walks the loaded model once to discover decoder layer class, expert containers, routers, LoRA targets, and aux-loss support. No hardcoded class names.
-- **Liger Kernel integration** — Triton-fused RMSNorm / RoPE / SwiGLU / CrossEntropy, applied via `_apply_liger_kernel_to_instance` before LoRA and FSDP wrap.
-- **Pluggable evaluation subsystem** — in-training validation (loss, perplexity, token accuracy) and LM benchmarks (HellaSwag, ARC-Easy, ARC-Challenge), all distributed-safe and extensible via `@register_metric` / `@register_benchmark`. Optimizer state is offloaded to CPU before eval and restored after to reclaim GPU memory.
-- **Pluggable optimizer system** — use any built-in PyTorch optimizer by class name (`backend: torch, class_name: Adadelta`), or register custom optimizers via `@register_optimizer` plugins (built-in: Lion).
-- **Observability** — MLflow push-based experiment tracking (file-backed store under `$HOME/mlflow-runs`), W&B (optional), and Ray Dashboard with Prometheus-formatted metrics.
-- **Inference CLI** — `bhaskera-infer` with config-driven generation, optional TurboQuant KV cache and speculative decoding hooks declared in the config schema.
+<br>
 
-## Repository layout
+<table><tr><td align="center">
 
-```
-Bhaskera-qlora/
-├── configs/                      # YAML run configs (one per scenario)
-├── scripts/
-│   └── submit.sh                 # SLURM submission script
-├── src/bhaskera/
-│   ├── config.py                 # dataclass schema + YAML loader
-│   ├── introspect.py             # ModelProfile auto-detection
-│   ├── data/                     # Ray Data datasets, formats, tokenisation
-│   ├── distributed/              # FSDP2 / DDP wrap + DCP checkpoints
-│   ├── launcher/                 # CLI entry points
-│   ├── models/                   # HF loader + LoRA + QLoRA quantization
-│   ├── trainer/                  # training loop, MoE, optim, eval lifecycle
-│   ├── evaluation/               # Evaluator, distributed validation, benchmarks
-│   ├── plugins/                  # built-in metrics, benchmarks, optimizers
-│   └── utils/                    # telemetry + experiment trackers
-├── bhaskera-activate.sh          # generated by setup.sh — sources venv + CUDA
-├── pyproject.toml
-├── requirements.txt
-└── setup.sh                      # one-shot installer
-```
+**सं गच्छध्वं सं वदध्वं सं वो मनांसि जानताम् ।<br>देवा भागं यथा पूर्वे संजानाना उपासते ॥**
+
+<sub><i>saṃ gacchadhvaṃ saṃ vadadhvaṃ saṃ vo manāṃsi jānatām ·<br>devā bhāgaṃ yathā pūrve saṃjānānā upāsate</i></sub>
+
+“Move together, speak together, let your minds be in accord —<br>as the gods of old, in harmony, each took their share.”
+
+<sub>— Ṛgveda 10.191.2 · भास्कर (Bhāskara), “maker of light”, is a Sanskrit name for the Sun.</sub>
+
+</td></tr></table>
+
+</div>
+
+---
+
+## Overview
+
+Bhaskera is a training framework for supervised fine-tuning and continual pre-training of causal language models on one GPU, one node or many nodes. It builds on PyTorch FSDP2 / DDP, Hugging Face `transformers` 5 and PEFT, Ray, FlashAttention and vLLM — no DeepSpeed or Megatron dependency.
+
+Bhaskera reads a loaded model's **structure** — decoder layers, expert containers, routers, attention entry points — and turns on fast paths only after **verifying them numerically** against the model's own forward pass. No code path checks a model name, so Llama, Qwen, Gemma, OLMoE and remote-code MoE models such as Param2 and Sarvam all run through the same code, and new architectures usually need no changes.
+
+## What's new in 3.0
+
+- **Grouped-GEMM MoE experts** for models whose experts run as Python loops — 4.0–4.5× faster training on the remote-code MoE models we measured, verified block by block.
+- **Padding-free long-context packing** with FlashAttention varlen and a startup proof of document isolation — full fine-tuning of 8B models at 64k tokens per GPU.
+- **transformers 5** support, including remote code written for transformers 4.
+- **vLLM-first inference** with an HF fallback, and **weight sync into a running vLLM engine** — the groundwork for RL fine-tuning.
+- **A one-command installer** for workstations, cloud VMs, Ray clusters and SLURM.
+
+See the [changelog](CHANGELOG.md) for everything, including breaking changes.
+
+## Key features
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**⚡ Fast MoE, verified, not assumed**<br>
+Per-expert loops are replaced by grouped GEMM (`torch._grouped_mm`) block by block, only after the inferred routing plan — top-k, scaling, shared experts — reproduces the block's own output. Stacked-expert models use transformers 5's kernels. fp32 routers stay fp32 under FSDP2.
+
+</td>
+<td width="50%" valign="top">
+
+**📏 Long context without padding**<br>
+Packed conversations train as FlashAttention varlen rows with per-document `cu_seqlens`. At startup Bhaskera checks that the gradient from one packed document to another is **exactly zero**. A fused linear + cross-entropy head never materialises `[tokens × vocab]` logits.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+**🔁 Training and serving share the same tensors**<br>
+`bhaskera.serving` streams the live model (FSDP2, DDP, LoRA) as the original checkpoint's tensors — LoRA merged, experts un-fused, names and dtypes restored — to a servable directory for `vllm serve`, or straight into a running vLLM engine.
+
+</td>
+<td valign="top">
+
+**🧩 One structural pass drives everything**<br>
+`introspect.py` decides FSDP units, activation checkpointing, LoRA targets, router freezing and the MoE auxiliary loss from the model's structure. Remote code written for transformers 4 loads on 5 through generic compatibility tables.
+
+</td>
+</tr>
+</table>
 
 ## Installation
 
-`setup.sh` detects CUDA via a layered probe (env vars → `CUDA_HOME` → `nvcc` → `nvidia-smi` → Spack → SLURM probe), maps the version to a PyTorch wheel tag (`cu118` / `cu121` / `cu124`), creates a Python 3.11 venv with `uv`, installs the matched torch wheel first, then installs Bhaskera with `[wandb,mlflow]` extras, and finally builds `flash-attn` out-of-band with `--no-build-isolation` (skipped on CPU-only setups; failure is non-fatal).
+Bhaskera runs on Linux with NVIDIA GPUs; CPU-only installs work for development and tests. No SLURM, Spack or module system is required.
+
+**One command** — detects CUDA, creates `./.venv`, installs vLLM, Bhaskera and FlashAttention:
 
 ```bash
-bash setup.sh
-# overrides:
-BHASKERA_CUDA=12.4 bash setup.sh
-BHASKERA_VENV=/path bash setup.sh
+git clone https://github.com/dcll-iiitd/Bhaskera.git
+cd Bhaskera
+bash setup.sh                  # options: --cpu  --no-flash-attn  --no-vllm  --dev  --help
+source .venv/bin/activate
 ```
 
-The script writes `bhaskera-activate.sh` to the project root — source this at the top of SLURM job scripts to load CUDA and activate the venv in one line.
+**Manual (pip):**
 
-For QLoRA, also install BitsAndBytes separately (GPU-specific, not in `pyproject.toml`):
 ```bash
-pip install bitsandbytes
+pip install vllm                               # first: it pins the CUDA torch build Bhaskera trains on
+pip install -e ".[mlflow,dev]"
+pip install flash-attn --no-build-isolation    # optional
 ```
 
-## CLI entry points
+Check the install with `pytest src/bhaskera/tests src/bhaskera/inference/tests -q` (CPU, ~10 s). FlashAttention builds, CUDA-toolkit matching, multi-machine and SLURM setups: [installation guide](docs/GUIDE.md#installation).
 
-Declared in `pyproject.toml` under `[project.scripts]`:
+## Quick start
 
-| Command | Module | Purpose |
-|---|---|---|
-| `bhaskera-train` | `bhaskera.launcher.train` | Ray Train driver — submits `TorchTrainer` with `worker_fn` per GPU |
-| `bhaskera-tokenize` | `bhaskera.launcher.tokenize` | Tokenise a dataset once and persist to Parquet cache |
-| `bhaskera-infer` | `bhaskera.launcher.infer` | Single-prompt or batch generation from a checkpoint |
-| `bhaskera-diag` | `bhaskera.launcher.diagnostics` | NCCL all-reduce + bandwidth check |
-| `bhaskera-dashboard` | `bhaskera.launcher.dashboard` | Start / stop the MLflow UI on the login node |
+Every run is one YAML file. Tokenise once, then train.
 
-## Configuration
+### Supervised fine-tuning
 
-All runs are driven by a single YAML file passed via `--config`. The schema is defined as dataclasses in `src/bhaskera/config.py` and loaded by `load_config(path)`. Top-level sections:
-
-- `plugins` — list of optimizer plugin module paths to import at startup (`plugins.optimizers: [...]`)
-- `model` — name, dtype, attention implementation, `trust_remote_code`, `use_liger_kernel`, `quantization` (`"none"` / `"qlora"`)
-- `data` — dataset name, sequence length, `is_cpt` flag for CPT, tokenizer cache paths, format renderer, local source paths
-- `lora` — rank, alpha, dropout, target modules (`["auto"]` triggers introspection), MoE knobs
-- `moe` — aux loss weights, router freezing, expert utilisation logging
-- `training` — batch size, gradient accumulation, LR schedule, distributed strategy block
-- `training.optimizer` — `backend: "default"|"torch"|"plugin"`, `class_name` (for built-in torch), `name` (for plugin), `kwargs`
-- `training.distributed` — `strategy: fsdp | ddp` plus an `fsdp` and `ddp` sub-block
-- `checkpoint` — save directory, interval, retention
-- `logging` — tracker selection (`wandb`, `mlflow`, `ray`, list, or `none`), project, run name
-- `evaluation` — `enabled`, `offload_optimizer`, `validation` (metrics, frequency), `benchmarks` (tasks, frequency)
-- `monitoring` — Ray Dashboard host/port, metrics export port, per-step metric toggles
-- `inference` — generation params, KV cache mode, TurboQuant and speculative decoding sub-configs
-
-See `configs/` for working examples:
-
-| Config | Purpose |
-|---|---|
-| `2node.yaml` | Param2-17B MoE, FSDP, 4 GPUs (2 nodes × 2) |
-| `param_qlora.yaml` | Param2-17B QLoRA + DDP, A100 80 GB |
-| `qwen_ddp.yaml` | Qwen2.5-14B dense, DDP |
-| `qwen_hybrid_shard.yaml` | Qwen2.5-14B dense, FSDP HYBRID_SHARD |
-| `fsdp_cpt.yaml` | Qwen2.5-7B CPT, FSDP |
-| `pre.yaml` | Qwen2.5-1.5B CPT, DDP |
-| `eval.yaml` | CPT + validation + benchmark evaluation subsystem |
-| `adadelta.yaml` | CPT with built-in Adadelta optimizer (`backend: torch`) |
-| `lion.yaml` | CPT with Lion optimizer plugin (`backend: plugin`) |
-| `cpt_token.yaml` | Tokenize a CPT JSONL corpus |
-| `tokenize.yaml` | Tokenize UltraChat with Param2 tokenizer |
-| `tokenize_qwen.yaml` | Tokenize UltraChat with Qwen2.5 tokenizer |
-
-## Typical workflow
-
-### Supervised Fine-Tuning (SFT)
-
-1. **Tokenise once.** `bhaskera-tokenize --config configs/tokenize.yaml [--split both]` writes a Parquet shard set under `cfg.data.cache_dir` and prints a `tokenized_path:` snippet.
-2. **Paste the path** into the training config's `data.tokenized_path` (and `data.val_tokenized_path` if you tokenised a val split).
-3. **Train.** `bhaskera-train --config configs/your_run.yaml --num-workers <N>`. On SLURM, `scripts/submit.sh` bootstraps the Ray cluster and forwards to the same command.
-4. **Monitor.** Start `bhaskera-dashboard` on the login node for the MLflow UI; Ray Dashboard is exposed on `monitoring.dashboard_port` (default 8265).
-5. **Infer.** `bhaskera-infer --config configs/inference.yaml --prompt "..."`.
-
-### Continual Pre-Training (CPT)
-
-1. Prepare a JSONL corpus with one document per line (`{"text": "..."}`).
-2. Tokenize: `bhaskera-tokenize --config configs/cpt_token.yaml`. Set `data.is_cpt: true`, `data.path: /path/to/corpus.jsonl`, `data.cache_dir: ...`.
-3. Train: use `pre.yaml` / `fsdp_cpt.yaml` (set `data.is_cpt: true`, `lora.enabled: false`).
-
-### QLoRA Fine-Tuning
-
-1. Install BitsAndBytes: `pip install bitsandbytes`.
-2. In your config: `model.quantization: qlora`, `training.distributed.strategy: ddp`.
-3. Tokenize and train as with standard SFT. See `param_qlora.yaml` for a full working example.
-
-### Pluggable Optimizer
-
-To use a built-in PyTorch optimizer:
 ```yaml
+# sft.yaml
+model:
+  name: Qwen/Qwen3-8B
+  attn_impl: flash_attention_2
+data:
+  name: ultrachat                 # or `local` with train_path: my_data.jsonl
+  format: chatml                  # assistant-only labels from the model's chat template
+  seq_len: 4096
+  pack_sequences: true
+  cache_dir: data/cache
 training:
-  optimizer:
-    backend: "torch"
-    class_name: "Adadelta"
-    kwargs:
-      lr: 1.0
-      rho: 0.95
-```
-
-To use the Lion plugin:
-```yaml
-plugins:
-  optimizers:
-    - "bhaskera.plugins.optimizers.lion"
-training:
-  optimizer:
-    backend: "plugin"
-    name: "lion"
-    kwargs:
-      lr: 5.0e-6
-      betas: [0.9, 0.99]
-```
-
-### In-Training Evaluation
-
-Add to your config:
-```yaml
-evaluation:
+  batch_size: 1
+  lr: 1.0e-5
+  max_steps: 2000
+  distributed:
+    strategy: fsdp
+    fsdp: {activation_checkpointing: true}
+checkpoint:
   enabled: true
-  offload_optimizer: true
-  validation:
-    dataset: "validation"
-    every_n_steps: 40
-    every_n_epochs: 1
-    metrics:
-      - loss
-      - perplexity
-      - token_accuracy
-  benchmarks:
-    every_n_steps: 200
-    every_n_epochs: 1
-    tasks:
-      - hellaswag
-      - arc_easy
-      - arc_challenge
+  save_dir: checkpoints/qwen3-sft
+  export_hf: true                 # also write a servable HF directory at the end
 ```
 
-A `val_tokenized_path` must be set in `data` for validation to run. Benchmarks use the HuggingFace `datasets` library and do not require pre-tokenization.
+```bash
+bhaskera-tokenize --config sft.yaml --split train      # prints the tokenized_path to add under data:
+bhaskera-train    --config sft.yaml --num-workers 8    # one worker per GPU; Ray starts automatically
+```
 
-## Extension points
+### Long-context SFT
 
-| What to extend | Decorator | Where to register |
-|---|---|---|
-| New dataset | `@register("name")` / `@register_raw("name")` | `data/datasets/my_dataset.py` + `__init__.py` |
-| New chat format | `@register_format("name")` | Any module imported before training |
-| New validation metric | `@register_metric("name")` | Any module; lazy-imported by `get_metric("name")` |
-| New benchmark | `@register_benchmark("name")` | Any module; lazy-imported by `get_benchmark("name")` |
-| New optimizer plugin | `@register_optimizer("name")` | `plugins/optimizers/my_opt.py`; declare in `plugins.optimizers` YAML |
-| New logger | Subclass `BaseLogger` | Add branch in `utils/loggers/__init__.py` |
-| New model loader | `@register_model("org/name")` | Any module imported before `build_model` |
+```yaml
+data:
+  name: local
+  format: chatml
+  train_path: data/long_documents.jsonl
+  seq_len: 65536                  # tokens per GPU; documents are packed but never attend to each other
+  pack_sequences: true
+```
 
-See `ARCHITECTURE.md §7` for code examples for each extension type.
+<p align="center"><img src="docs/assets/packing.svg" alt="Padded batches waste compute on padding; Bhaskera packs whole conversations into rows and keeps them isolated" width="92%"></p>
 
-## Dependencies
+The log confirms `Packing: padding-free varlen flash-attention verified (mode=…)`. If a model cannot isolate packed documents, the run stops instead of silently training across them.
 
-Core runtime (from `pyproject.toml`):
+### LoRA on a Mixture-of-Experts model
 
-- `torch>=2.4`, `transformers>=4.45,<5.0.0`, `ray[train,data,default]>=2.10`
-- `peft>=0.10`, `accelerate>=0.20`, `datasets>=2.0`, `safetensors>=0.4`
-- `liger-kernel>=0.5`, `nvidia-ml-py>=12.535`
-- `omegaconf>=2.3.0`, `pyyaml>=6.0`, `numpy`, `pandas`, `psutil`, `tqdm`
+```yaml
+model:
+  name: bharatgenai/Param2-17B-A2.4B-Thinking
+  trust_remote_code: true
+lora:
+  enabled: true
+  r: 16
+  alpha: 32
+  target_modules: ["auto"]        # attention + dense / shared MLPs; experts only with include_experts: true
+  freeze_router: true
+moe:
+  expert_backend: auto            # grouped GEMM where verified, the model's own forward elsewhere
+  aux_loss_weight: 0.01
+```
 
-Optional extras: `wandb`, `mlflow`, `flash` (`flash-attn>=2.5`), `inference` (`scipy`), `dev` (`pytest`, `ruff`), `observability` (wandb + mlflow).
+<p align="center"><img src="docs/assets/moe-dispatch.svg" alt="Tokens are sorted by their expert once and run as one grouped GEMM instead of a loop over experts" width="92%"></p>
 
-Additional (install separately):
-- `bitsandbytes` — required for `model.quantization: qlora`.
+Models whose experts are separate modules run in a Python loop over experts; Bhaskera sorts the tokens by expert once and runs one grouped GEMM per projection — after checking that the result matches the block's own output.
+
+### Convert checkpoints to Hugging Face format and serve
+
+```bash
+bhaskera-export --config sft.yaml --latest --out export/qwen3-sft   # or --checkpoint <dir>, or --all
+vllm serve export/qwen3-sft                                          # also loads with from_pretrained / pushes to the Hub
+```
+
+Runs on CPU. For LoRA runs, `--lora merged` (default) writes a standalone model, `--lora adapter` just the PEFT adapter, `--lora both` both.
+
+### Generate from Python
+
+```python
+from bhaskera.config import load_config
+from bhaskera.inference import InferenceEngine
+
+engine = InferenceEngine(load_config("configs/examples/inference.yaml"), model_name="export/qwen3-sft")
+for g in engine.generate(["Explain attention in two sentences."], max_new_tokens=128):
+    print(g.text)              # g.reasoning holds the think block of reasoning models
+```
+
+The engine runs on vLLM when it is installed and a GPU is present, and on Hugging Face `generate()` otherwise.
+
+### Push trained weights into a running vLLM engine
+
+```python
+from bhaskera.serving import iter_hf_weights
+
+# Inside the training job, on every rank (FSDP gathers one tensor at a time):
+for name, tensor in iter_hf_weights(model, only_changed=True):   # LoRA merged, original HF names
+    ...  # rank 0 sends (name, tensor) to vLLM, e.g. model_runner.model.load_weights([(name, tensor)])
+```
+
+This is the weight path the upcoming RL trainer builds on; `make_vllm_weight_source` adapts it to vLLM's own weight-transfer engines.
+
+More in the [user guide](docs/GUIDE.md): continual pre-training, QLoRA, optimizers, evaluation, multi-node and SLURM.
+
+## Supported models
+
+Any causal LM that loads with `AutoModelForCausalLM` — from the Hub or a local path, including `trust_remote_code` models — is handled structurally. These were validated end to end in this release (training, packed-document isolation, export, vLLM serving):
+
+| Model | Type | Total parameters | Experts | MoE path |
+|---|---|---:|---|---|
+| [Llama-3.1-8B-Instruct](https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct) | dense | 8.0 B | — | — |
+| [Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B) | dense | 8.2 B | — | — |
+| [Gemma-2-9B-it](https://huggingface.co/google/gemma-2-9b-it) | dense, sliding-window attention | 9.2 B | — | — |
+| [OLMoE-1B-7B](https://huggingface.co/allenai/OLMoE-1B-7B-0924) | MoE | 6.9 B | 64, top-8 | transformers 5 grouped experts |
+| [Qwen1.5-MoE-A2.7B](https://huggingface.co/Qwen/Qwen1.5-MoE-A2.7B) | MoE + shared expert | 14.3 B | 60, top-4 | transformers 5 grouped experts |
+| [Param2-17B-A2.4B](https://huggingface.co/bharatgenai/Param2-17B-A2.4B-Thinking) | MoE, remote code | 17.2 B | 64, top-6, 2 shared | Bhaskera grouped GEMM |
+| [Sarvam-30B](https://huggingface.co/sarvamai/sarvam-30b) | MoE, remote code, fp32 router | 32.2 B | 128, top-6, 1 shared | Bhaskera grouped GEMM |
+
+<details>
+<summary><b>Feature matrix</b> — ✅ validated on GPUs in this release · ☑️ supported, not re-validated in this release · 🧪 experimental · 🔜 planned</summary>
+
+| Area | |
+|---|---|
+| **Training modes** | ✅ Full fine-tuning · ✅ LoRA (MoE-aware targets, frozen routers) · ✅ SFT with assistant-only labels from the chat template · ✅ Packed long-context SFT · ✅ QLoRA (NF4, DDP) · ☑️ Continual pre-training |
+| **Parallelism** | ✅ FSDP2 `FULL_SHARD` · ☑️ FSDP2 `SHARD_GRAD_OP` · ✅ DDP · ✅ single node (Ray Train, one worker per GPU) · ✅ multi-node Ray cluster · ☑️ SLURM (`scripts/submit.sh`) · 🔜 hybrid sharding (HSDP) · 🔜 context parallelism (Ulysses) |
+| **Kernels** | ✅ FlashAttention 2 varlen, document-isolated · ✅ grouped-GEMM MoE · ✅ fused linear + cross-entropy · ☑️ Liger Kernel · ✅ SDPA / eager fallbacks |
+| **Optimizers** | ✅ fused AdamW · ✅ any `torch.optim` class · ✅ Muon, AdEMAMix, Adan, Lion · 🧪 GaLore |
+| **Data** | ✅ Parquet tokenisation cache (Ray Data) · ✅ ChatML / Alpaca / ShareGPT + custom formats · ✅ UltraChat, local JSONL / JSON / Parquet · ☑️ OpenAssistant, RedPajama sample |
+| **Checkpoints** | ✅ sharded DCP with an atomic completion marker · ☑️ resume with the exact data position · ✅ export to a servable HF directory |
+| **Serving & RL** | ✅ `vllm serve` on exports · ✅ weight sync into a running vLLM engine · ✅ `bhaskera-infer` (vLLM, HF fallback) · 🔜 RL trainer |
+| **Evaluation** | ☑️ validation loss / perplexity / token accuracy · ☑️ HellaSwag, ARC-Easy, ARC-Challenge |
+| **Observability** | ✅ loss, grad-norm, real-token tok/s, padding, peak memory · ✅ Ray Train metrics · ✅ MLflow · ☑️ W&B, Ray Dashboard / Prometheus, NVML telemetry |
+
+</details>
+
+## Performance
+
+> **Hardware:** NVIDIA **H100 80GB HBM3 (SXM5, Hopper)**, 8 GPUs per node connected by NVLink, BF16. These numbers describe the H100 family only; other GPUs will differ.
+
+**tok/s** counts real tokens (no padding) summed over all GPUs; memory is the peak allocated per GPU. Medians after 5 warm-up steps — ranges, methodology and the exact configs are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+**Long-context SFT** · LongAlign-10k, packed, FSDP2, 1 node × 8 H100
+
+| Model | Fine-tuning | Context length | tok/s | tok/s per GPU | Peak memory / GPU |
+|---|---|---:|---:|---:|---:|
+| Llama-3.1-8B-Instruct | full | 65,536 | 28,062 | 3,508 | 42.2 GiB |
+| Llama-3.1-8B-Instruct | full | 32,768 | 37,260 | 4,657 | 26.3 GiB |
+| Qwen3-8B | full | 32,768 | 33,818 | 4,227 | 27.9 GiB |
+| Gemma-2-9B-it | full | 8,192 (model max) | 30,325 | 3,791 | 42.5 GiB |
+| Sarvam-30B (MoE) | LoRA | 32,768 | 56,628 | 7,078 | 30.0 GiB |
+
+**Short-context SFT** · UltraChat 200k, packed, context 2,048, FSDP2 (OLMoE LoRA: DDP), 1 node × 8 H100
+
+| Model | Fine-tuning | tok/s | tok/s per GPU | Peak memory / GPU |
+|---|---|---:|---:|---:|
+| OLMoE-1B-7B (MoE) | full | 128,265 | 16,033 | 12.4 GiB |
+| OLMoE-1B-7B (MoE) | LoRA, DDP | 166,838 | 20,855 | 15.6 GiB |
+| Qwen1.5-MoE-A2.7B | LoRA | 88,466 | 11,058 | 9.6 GiB |
+| Param2-17B-A2.4B (MoE) | LoRA | 81,851 | 10,231 | 10.2 GiB |
+| Sarvam-30B (MoE) | LoRA | 56,199 | 7,025 | 20.5 GiB |
+| Llama-3.1-8B-Instruct | full | 52,974 | 6,622 | 14.4 GiB |
+| Qwen3-8B | full | 47,103 | 5,888 | 15.1 GiB |
+| Gemma-2-9B-it | full | 35,514 | 4,439 | 42.5 GiB |
+
+**MoE fast path** · same model, data and settings; only the expert implementation differs (1 node × 8 H100)
+
+| Model | Context length | Model's own expert loop | Bhaskera grouped GEMM | Speed-up |
+|---|---:|---:|---:|---:|
+| Param2-17B-A2.4B, LoRA | 2,048 (unpacked) | 13,361 tok/s | 53,842 tok/s | **4.0×** |
+| Sarvam-30B, LoRA | 32,768 (packed) | 12,592 tok/s | 56,628 tok/s | **4.5×** |
+
+**Multi-node** · LongAlign-10k, 32k packed, Llama-3.1-8B-Instruct full fine-tuning, FSDP2, NCCL over AWS EFA (RDMA)
+
+| Setup | GPUs | tok/s | tok/s per GPU | Peak memory / GPU |
+|---|---:|---:|---:|---:|
+| 1 node | 8 × H100 | 37,260 | 4,657 | 26.3 GiB |
+| 2 nodes | 12 × H100 (8 + 4) | 52,289 | 4,357 | 24.4 GiB |
+
+94% of the single-node per-GPU throughput across two nodes. Measured on a shared cluster: the second node's other four GPUs were running unrelated jobs during the run.
+
+## How it works
+
+<p align="center"><img src="docs/assets/hero.svg" alt="Data → Train → Export → Serve, with trained weights flowing back into vLLM" width="100%"></p>
+
+```mermaid
+flowchart LR
+    subgraph Data
+        A[HF Hub / JSONL / Parquet] --> B[bhaskera-tokenize<br/>chat template · packing]
+        B --> C[(Parquet cache)]
+    end
+    subgraph Train["bhaskera-train · Ray Train, one worker per GPU"]
+        D[load model<br/>transformers 5] --> E[introspect<br/>layers · experts · routers]
+        E --> F[verified fast paths<br/>grouped-GEMM MoE · fused CE]
+        F --> G[LoRA / QLoRA]
+        G --> H[FSDP2 / DDP<br/>activation checkpointing]
+        H --> I[training loop<br/>varlen packing · aux loss]
+    end
+    C --> I
+    I --> J[(DCP checkpoints)]
+    I --> K[bhaskera.serving<br/>original HF tensors]
+    J --> L[bhaskera-export]
+    L --> M[vllm serve]
+    K -->|weight sync| N[running vLLM engine]
+    L --> O[bhaskera-infer<br/>vLLM · HF fallback]
+```
+
+## Documentation
+
+| | |
+|---|---|
+| [User guide](docs/GUIDE.md) | installation, CLIs, configuration, workflows (SFT, long context, CPT, QLoRA, evaluation), MoE, export / serving / weight sync, inference, multi-node and SLURM, extending |
+| [Benchmarks](docs/BENCHMARKS.md) | every measured number with ranges, methodology, correctness checks, reproduction |
+| [Architecture](docs/ARCHITECTURE.md) | design reference: process model, module internals, design decisions, extension recipes |
+| [Code flow](docs/CODE_FLOW.md) | call-level walkthrough of a training run |
+| [Config reference](configs/README.md) | every config key; example and benchmark configs |
+| [Changelog](CHANGELOG.md) | release notes, including breaking changes |
+
+## Roadmap
+
+- **RL fine-tuning** — rollouts on vLLM, rewards and policy optimisation, built on the weight sync that ships in 3.0.
+- **Context parallelism** (Ulysses-style) for single documents larger than one GPU's memory.
+- **Hybrid sharding** (HSDP) for large multi-node FSDP2 jobs.
+
+## Contributing
+
+Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md). The ground rule: no code path may depend on a model name; extend the structural detection or the verified candidate sets instead.
+
+## Citation
+
+```bibtex
+@software{bhaskera2026,
+  title  = {Bhaskera: Distributed Fine-Tuning for Dense and Mixture-of-Experts LLMs},
+  author = {{Bhaskera contributors}},
+  year   = {2026},
+  url    = {https://github.com/dcll-iiitd/Bhaskera},
+  note   = {Version 3.0.0}
+}
+```
+
+## License
+
+Bhaskera is released under the [Apache License 2.0](LICENSE).
+
+## Acknowledgements
+
+Bhaskera builds on [PyTorch](https://pytorch.org), [Hugging Face transformers](https://github.com/huggingface/transformers) and [PEFT](https://github.com/huggingface/peft), [vLLM](https://github.com/vllm-project/vllm), [Ray](https://github.com/ray-project/ray), [FlashAttention](https://github.com/Dao-AILab/flash-attention) and [Liger Kernel](https://github.com/linkedin/Liger-Kernel).

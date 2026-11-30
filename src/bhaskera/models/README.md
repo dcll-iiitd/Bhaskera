@@ -1,105 +1,81 @@
-# src/bhaskera/models/
+# `bhaskera.models`
 
-HuggingFace model loading, optional Liger Kernel patching, and PEFT-based LoRA application.
-
-## Module layout
+Builds the training model: HF load → introspection → kernel substitution → LoRA / QLoRA. Every step is structural or numerically verified — no code path checks a model or class name.
 
 ```
 models/
-├── __init__.py      # re-exports build_model, register_model
-├── loader.py        # build_model + Liger Kernel hook + custom registry
-└── lora.py          # apply_lora + MoE router freezing
+├── loader.py          # build_model(cfg, device) -> (model, ModelProfile); @register_model
+├── remote_compat.py   # transformers-4 remote code on transformers 5 (generic tables)
+├── moe_fused.py       # grouped-GEMM experts for per-expert ModuleList MoE blocks (verified per block)
+├── fused_ce.py        # fused linear + cross-entropy head (no [B, T, vocab] logits)
+├── lora.py            # PEFT LoRA, MoE-aware targets, router freezing, strategy-gated dtype
+└── quantization.py    # BitsAndBytes NF4 config for QLoRA (DDP only)
 ```
 
-## Public API
+## `build_model` pipeline
 
-Re-exported from `bhaskera.models`:
+| # | Step | Notes |
+|---|---|---|
+| 1 | `AutoConfig` | `attn_implementation` is set on the config too — legacy remote code reads `config._attn_implementation`, and setting only the kwarg silently downgrades FA2 to SDPA. `moe.expert_backend: native` selects transformers' eager experts. With `trust_remote_code`, `remote_compat.restore_removed_helpers()` runs first and `honour_legacy_flags()` after. |
+| 2 | `AutoModelForCausalLM.from_pretrained` | `dtype=` from `model.dtype`; `low_cpu_mem_usage`; QLoRA quantization config when `model.quantization: qlora`. Remote code: `restore_nonpersistent_buffers()` recomputes buffers transformers 5 leaves uninitialised (e.g. RoPE `inv_freq`). A warning is logged if the attention implementation in use differs from the one requested. |
+| 3 | `introspect_model` | `ModelProfile`: decoder-layer class, experts (per-expert `ModuleList` or stacked 3-D containers), routers (weight rows == `num_experts`), LoRA targets, `num_experts` / `experts_per_token`. |
+| 4 | Router buffer precision | fp32 router buffers (e.g. expert-correction bias) restored to fp32 after a bf16 load. |
+| 5 | Liger Kernel | `_apply_liger_kernel_to_instance` (dispatches on `config.model_type`; no-op for unknown types). Failures are warnings. |
+| 6 | `apply_fused_moe` | MoE only, see below. |
+| 7 | `maybe_enable_fused_ce` | `model.fused_linear_ce` (default on); skipped automatically when the model applies final-logit soft-capping. |
+| 8 | `apply_lora` | When `lora.enabled`. |
 
-- `build_model(cfg, device) -> (nn.Module, ModelProfile)`
-- `register_model(name)` — decorator for non-HF custom loaders
+FSDP2 / DDP wrapping happens afterwards in `bhaskera.distributed.wrap_model`.
 
-## `loader.py` — `build_model`
+## `moe_fused.py` — grouped-GEMM experts
 
-Loads a model, runs introspection, applies Liger Kernel patches, applies LoRA if configured.
+For every MoE block whose experts are a per-expert `nn.ModuleList` (common in remote code), Bhaskera infers a *plan* and verifies it before swapping the forward:
 
-### Flow
+1. **Expert MLP** — `nn.Linear` children reading / writing `hidden`; gated vs plain, which projection is the gate, and the activation are chosen by matching `expert(x)` on a probe.
+2. **Routing rule** — router returning `[T, E]` logits: softmax / sigmoid, top-k, renormalisation and scaling factors (on the block, router, or config, e.g. `routed_scaling_factor`) are searched. Router returning a tuple (DeepSeek-style gates that already did top-k, expert bias, grouped routing): index / weight tensors are picked by dtype and shape, with the same scale candidates.
+3. **Shared experts and output structure** — detected and kept.
+4. **Verification** — the fused block must reproduce the block's own output on a random probe; otherwise the block keeps its native forward and the reason is logged (`Fused MoE plan … / kept native — <reason>`).
 
-1. **Resolve dtype.** `cfg.model.dtype="auto"` defers to HF's auto-detection; otherwise mapped from string via `_DTYPE_MAP` (`float32` / `float16` / `bfloat16`).
-2. **Load.**
-   - If `cfg.model.name` is in `_CUSTOM_REGISTRY` (populated via `@register_model`), the registered callable is invoked.
-   - Otherwise: `AutoConfig.from_pretrained` then `AutoModelForCausalLM.from_pretrained` with `low_cpu_mem_usage=True`, the resolved `torch_dtype`, `trust_remote_code`, and `attn_implementation` if set.
-   - Migration to `device` happens only when `device.type != "cpu"` (FSDP path keeps params on CPU until the wrap step shards them onto GPU).
-3. **Introspect.** `introspect_model(model)` returns a `ModelProfile`. When `cfg.model.dtype` is explicit (not `"auto"`), `profile.model_dtype` is overwritten with the resolved type.
-4. **Liger Kernel patching.** `_maybe_apply_liger_kernel(model, cfg)` calls `_apply_liger_kernel_to_instance(model=model)` — Liger dispatches on `model.config.model_type`, so it transparently supports Llama, Mistral, Mixtral, Qwen 2/2.5/3, Gemma 1/2/3, Phi3, Granite, Olmo2, etc., and no-ops on anything else. Done **before** LoRA so PEFT wraps the already-fused modules. Done **before** FSDP wrap (handled later) so sharding sees the final module classes. All errors are downgraded to warnings — training continues on the vanilla HF kernels if Liger refuses to patch.
-5. **LoRA.** If `cfg.lora.enabled`, calls `apply_lora(model, cfg, profile)`.
+Execution: tokens sorted by expert once, one `torch._grouped_mm` per projection (sm90+, bf16, torch ≥ 2.8; sorted per-expert matmuls elsewhere), un-permute — no host syncs. Fused blocks store experts as stacked `experts.w_in` / `experts.w_out`; `bhaskera.serving` maps them back to the original per-expert names. Routers whose checkpoint weights are fp32 are run in fp32 (`router._bhaskera_fp32_unit`, see `distributed/fsdp.py`).
 
-### Custom model registration
+Stacked-expert models (transformers 5: Qwen-MoE, OLMoE, DeepSeek, …) already run transformers' own `grouped_mm` experts and are left alone.
+
+`moe.expert_backend`: `auto` (default) | `grouped_mm` | `loop` | `native`.
+
+## `fused_ce.py` — fused linear + cross-entropy
+
+The output embedding (found with `get_output_embeddings()`) gets a subclass whose forward, only while the training loop arms it with labels, returns the mean CE computed chunk-wise (Liger's fused kernel if installed, else chunked + checkpointed PyTorch). The `[B, T, vocab]` logits are never materialised — at 32k tokens this is 15–19 GB of fp32 logits per GPU. Validation and generation see a plain `nn.Linear`.
+
+## `lora.py` — LoRA
+
+- `target_modules: ["auto"]` → `profile.lora_targets`. With stacked-expert containers (transformers 5) and `include_experts: false`, targets become exact module paths of the non-expert `nn.Linear`s, so PEFT never converts expert parameters into `target_parameters`.
+- `include_experts: true` adds expert projections.
+- Routers are frozen (`lora.freeze_router`, default on) — only modules introspection identified as routers.
+- **dtype:** under FSDP2 the adapters are cast to the base dtype (uniform-dtype shard groups); under DDP they stay fp32 with autocast (bf16 AdamW moments would underflow typical LoRA updates).
+
+## `remote_compat.py` — legacy remote code on transformers 5
+
+Keyed off what the installed library lacks and what the class declares, never the model:
+
+| Mechanism | Fixes |
+|---|---|
+| `_REMOVED_HELPERS` | helpers removed in v5 that remote code imports (e.g. `is_torch_fx_available`) |
+| `_REMOVED_REGISTRY_ENTRIES` | removed registry keys (e.g. `ROPE_INIT_FUNCTIONS["default"]`) |
+| `honour_legacy_flags` | `_supports_flash_attn_2` → `_supports_flash_attn`; list-form `_tied_weights_keys` → v5 mapping |
+| `restore_nonpersistent_buffers` | non-persistent buffers v5 no longer initialises, recomputed via the model's `_init_weights` |
+
+Validated against transformers 4.57: fp32 logits within 2e-6 and identical argmax on all seven reference models.
+
+## `quantization.py` — QLoRA
+
+NF4 4-bit base (BitsAndBytes) + full-precision adapters. DDP only — `strategy: fsdp` with `quantization: qlora` fails fast.
+
+## Custom loaders
 
 ```python
 from bhaskera.models import register_model
 
 @register_model("my-model")
 def load(cfg, device):
-    # return an nn.Module
-    ...
+    return MyCausalLM(...)
 ```
-
-Then set `model.name: my-model` in the YAML.
-
-### Why deliberately *not* set certain HF kwargs
-
-The loader does not set `max_position_embeddings` or `output_router_logits` at load time. Truncation to `seq_len` is the tokenizer's responsibility, and router logits are requested per-forward by the training loop when MoE aux loss is needed.
-
-## `lora.py` — `apply_lora`
-
-PEFT-based LoRA injection with MoE awareness.
-
-### Target resolution
-
-- `cfg.lora.target_modules == ["auto"]` → uses `profile.lora_targets` from introspection. Falls back to PEFT's own defaults when the profile didn't find anything.
-- Explicit list → used verbatim.
-- MoE with `cfg.lora.include_experts=True` → expert-FFN linear names from `_find_expert_linear_names(model, profile)` are merged into the target list.
-
-### PEFT config
-
-```python
-PeftLoraConfig(
-    task_type=TaskType.CAUSAL_LM,
-    r=cfg.lora.r,
-    lora_alpha=cfg.lora.alpha,
-    lora_dropout=cfg.lora.dropout,
-    bias="none",
-    target_modules=target_modules,        # if resolved
-    modules_to_save=cfg.lora.modules_to_save,  # if non-empty
-)
-```
-
-### Strategy-gated dtype cast
-
-This is the critical bit, and the rationale lives in the module docstring:
-
-- **FSDP path** — LoRA A/B parameters (PEFT default fp32) are cast to `profile.model_dtype` (typically bf16). FSDP2 requires uniform original dtype within a shard group; without the cast, FSDP raises `AssertionError: FSDP expects uniform original parameter dtype but got {torch.float32, torch.bfloat16}`.
-- **DDP / single-GPU path** — LoRA params stay in fp32. DDP has no uniform-dtype constraint, and the training loop wraps DDP forwards in `torch.autocast`. Pre-casting to bf16 would (a) put AdamW's `exp_avg` and `exp_avg_sq` in bf16, quantising most LoRA gradients to zero with `β₂=0.95` at typical LRs around `2e-4`, and (b) defeat the autocast design.
-
-Trade-off acknowledged in the docstring: under FSDP, AdamW moments for LoRA end up in bf16 instead of fp32 — slightly noisier but fine for LoRA SFT, and `reduce_dtype=float32` (the MoE default) keeps gradient reductions in fp32. To get true fp32 master weights under FSDP, load the base model in fp32 (`model.dtype: float32`) and let `MixedPrecisionPolicy(param_dtype=bf16)` handle forward-time casting.
-
-### Router freezing
-
-When `profile.is_moe` and `cfg.lora.freeze_router` (default `True`), `_freeze_router_weights()` calls `param.requires_grad_(False)` on every parameter whose name matches a router substring (`gate`, `router`, `switch`, `gating`) or appears in `profile.router_module_names`. Training routers under LoRA is empirically destabilising for MoE.
-
-`introspect.py` detects routers structurally (parameter-bearing siblings of an `experts` ModuleList), which correctly avoids flagging SwiGLU's `gate_proj` as a router.
-
-### Logging
-
-After applying, the function logs the trainable parameter count, total parameter count, and trainable percentage. Typical LoRA SFT runs land between 0.1% and 1% trainable.
-
-## Interaction with the rest of the pipeline
-
-| Step | Where | Notes |
-|---|---|---|
-| HF load | `loader.build_model` | `low_cpu_mem_usage=True`, configured `torch_dtype` |
-| Introspection | `loader.build_model` | populates `ModelProfile` |
-| Liger patching | `loader._maybe_apply_liger_kernel` | before LoRA, before FSDP |
-| LoRA wrap | `lora.apply_lora` | PEFT `get_peft_model`, then dtype cast |
-| Router freeze | `lora._freeze_router_weights` | MoE only |
-| Distributed wrap | `bhaskera.distributed.wrap_model` | called by `launcher/worker.py` after `build_model` |

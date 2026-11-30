@@ -1,0 +1,16 @@
+# Any torch.optim class by name (here RAdam). See docs/GUIDE.md#optimizers for the list.
+model:
+  name: Qwen/Qwen2.5-0.5B-Instruct
+data:
+  name: local
+  format: chatml
+  train_path: examples/data/chat.jsonl
+  pack_sequences: true
+training:
+  batch_size: 1
+  grad_accum: 1
+  lr: 1.0e-5
+  max_steps: 100
+  optimizer:
+    backend: torch
+    class_name: RAdam

@@ -128,12 +128,10 @@ class MLflowLogger(BaseLogger):
             )
             return
 
-        # Resolve the tracking URI: cfg overrides env, env overrides default.
-        uri = (
-            getattr(log_cfg, "mlflow_tracking_uri", None)
-            or os.environ.get("MLFLOW_TRACKING_URI")
-            or f"file://{Path.home() / 'mlflow-runs'}"
-        )
+        # Tracking URI: config, then MLFLOW_TRACKING_URI, then a SQLite store
+        # under ~/mlflow-runs (MLflow 3 no longer accepts a plain file store
+        # by default). Shared with bhaskera-dashboard via mlflow_store.
+        from .mlflow_store import resolve
         experiment = (
             getattr(log_cfg, "mlflow_experiment", None)
             or getattr(log_cfg, "project", "bhaskera")
@@ -141,19 +139,17 @@ class MLflowLogger(BaseLogger):
         run_name = getattr(log_cfg, "run_name", "run")
         artifacts_every = int(getattr(log_cfg, "mlflow_log_artifacts_every", 50) or 50)
         self._artifacts_every = max(1, artifacts_every)
-
-        # Ensure file-backed stores exist on disk before MLflow tries to use them.
-        if uri.startswith("file://"):
-            try:
-                Path(uri[len("file://"):]).mkdir(parents=True, exist_ok=True)
-            except OSError as e:
-                logger.warning(
-                    f"MLflowLogger: could not create store dir {uri!r}: {e} — no-op."
-                )
-                return
+        try:
+            uri, artifact_root = resolve(getattr(log_cfg, "mlflow_tracking_uri", None))
+        except OSError as e:
+            logger.warning(f"MLflowLogger: could not prepare the MLflow store: {e} — no-op.")
+            return
 
         try:
             mlflow.set_tracking_uri(uri)
+            if artifact_root and mlflow.get_experiment_by_name(experiment) is None:
+                # Otherwise artifacts land in ./mlruns of whatever directory the job ran in.
+                mlflow.create_experiment(experiment, artifact_location=f"{artifact_root}/{experiment}")
             mlflow.set_experiment(experiment)
             run = mlflow.start_run(run_name=run_name)
             self._run_id = run.info.run_id
@@ -230,43 +226,36 @@ class MLflowLogger(BaseLogger):
                 tags[k.strip()] = v.strip()
             else:
                 tags[t.strip()] = "true"
-        for k, v in tags.items():
-            try:
-                mlflow.set_tag(k, _truncate(v, _PARAM_VALUE_MAX), run_id=run_id)
-            except Exception:
-                pass
-
-        # Params: high-level run identity + full nested cfg.as_dict().
-        base_params = {
+        # Params: high-level run identity + full nested cfg.as_dict(), flattened.
+        params: dict[str, str] = {
             "host": self._hostname,
             "slurm_job": os.environ.get("SLURM_JOB_ID", ""),
             "slurm_nodelist": os.environ.get("SLURM_JOB_NODELIST", ""),
-            "world_size": self._world_size,
-            "rank": self._rank,
-            "num_gpus": _num_gpus(),
+            "world_size": str(self._world_size),
+            "rank": str(self._rank),
+            "num_gpus": str(_num_gpus()),
         }
-        for k, v in base_params.items():
-            try:
-                mlflow.log_param(k, _truncate(str(v), _PARAM_VALUE_MAX), run_id=run_id)
-            except Exception:
-                pass
-
-        # Nested cfg: flatten with dot notation; any value over 500 chars is
-        # split further (or json-dumped + truncated, with a note).
         try:
             cfg_dict = cfg.as_dict()
         except Exception:
             cfg_dict = {}
         for k, v in _flatten(cfg_dict):
-            try:
-                mlflow.log_param(k, _truncate(_stringify(v), _PARAM_VALUE_MAX), run_id=run_id)
-            except Exception:
-                # MLflow rejects duplicate / oversized params silently here.
-                pass
+            params.setdefault(k, _stringify(v))
 
-    # --------------------------------------------------------------
-    # BaseLogger
-    # --------------------------------------------------------------
+        # Explicit client + batched writes: mlflow.log_param / set_tag take no
+        # run_id (MLflow 3), and one request per param is slow on a database store.
+        from mlflow.entities import Param, RunTag
+        client = mlflow.tracking.MlflowClient()
+        tag_list = [RunTag(k, _truncate(str(v), _PARAM_VALUE_MAX)) for k, v in tags.items()]
+        param_list = [Param(k, _truncate(str(v), _PARAM_VALUE_MAX)) for k, v in params.items()]
+        try:
+            for i in range(0, len(tag_list), 100):
+                client.log_batch(run_id, tags=tag_list[i:i + 100])
+            for i in range(0, len(param_list), 100):
+                client.log_batch(run_id, params=param_list[i:i + 100])
+        except Exception as e:
+            logger.warning(f"MLflowLogger: could not record run config / tags: {e}")
+
     def log(self, metrics: dict[str, Any], step: int) -> None:
         if not self._available or not metrics:
             return
@@ -457,7 +446,7 @@ def _num_gpus() -> int:
 # Live training-log line renderer
 # ------------------------------------------------------------------
 
-_THROUGHPUT_KEYS = ("tokens/s", "tokens_per_sec", "throughput", "samples/s", "samples_per_sec")
+_THROUGHPUT_KEYS = ("throughput/tokens_per_sec_global", "tokens/s", "tokens_per_sec", "throughput", "samples/s", "samples_per_sec")
 _RENDERED_FORCED = {"loss", "lr", *_THROUGHPUT_KEYS}
 _MODEL_KEYS = ("model/total_params", "model/trainable_params", "model/world_size")
 

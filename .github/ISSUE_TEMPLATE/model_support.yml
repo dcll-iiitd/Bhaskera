@@ -1,0 +1,30 @@
+name: Model does not work
+description: A model loads, trains or serves incorrectly in Bhaskera
+labels: [model-support]
+body:
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: Hub id or architecture (and whether it needs trust_remote_code)
+      placeholder: org/model-name
+    validations:
+      required: true
+  - type: dropdown
+    id: stage
+    attributes:
+      label: Where it fails
+      options: [loading, MoE fusion (kept native / wrong output), packing isolation check, LoRA, FSDP2 / DDP wrap, training, export, vLLM serving / weight sync, inference]
+    validations:
+      required: true
+  - type: textarea
+    id: lines
+    attributes:
+      label: Bhaskera log lines
+      description: "Paste the lines starting with `Fused MoE plan`, `kept native`, `Packing:` and any warning or traceback."
+      render: text
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "GPU, torch, transformers, vLLM versions"

@@ -20,7 +20,11 @@ import torch.distributed as dist
 
 logger = logging.getLogger(__name__)
 
-_BHASKERA_VERSION = "2.3.0"
+try:  # recorded in cache metadata; single source of truth is pyproject.toml
+    from importlib.metadata import version as _pkg_version
+    _BHASKERA_VERSION = _pkg_version("bhaskera")
+except Exception:
+    _BHASKERA_VERSION = "unknown"
 
 def _cache_version_hash(
     model_name: str,
@@ -199,7 +203,7 @@ def load_tokenized(tokenized_path: str, cfg, world_size: int) -> ray.data.Datase
 
     parquet_files = list(Path(tokenized_path).glob("*.parquet"))
     if not parquet_files:
-        raise FileNotFoundError(f"No parquet files in cache.")
+        raise FileNotFoundError("No parquet files in cache.")
 
     ds = ray.data.read_parquet(tokenized_path)
     num_partitions = _compute_num_partitions(cfg, world_size)
@@ -272,7 +276,9 @@ class TokenizerActor:
                 texts_or_msgs = texts_or_msgs.tolist()
 
         has_template = hasattr(self.tokenizer, "apply_chat_template") and getattr(self.tokenizer, "chat_template", None)
-        from bhaskera.data.formats.builtins import _manual_chatml_tokenize, _apply_chat_template_safe
+        from bhaskera.data.formats.builtins import (
+            _apply_chat_template_safe, _manual_chatml_tokenize, template_assistant_labels,
+        )
 
         # -- Continuous Packing / CPT Mode (Cross-boundary truncation) ------------------------
         if self.is_cpt:
@@ -295,10 +301,16 @@ class TokenizerActor:
                                     item, tokenize=True, return_dict=True, return_assistant_tokens_mask=True
                                 )
                                 ids = enc["input_ids"]
-                                if "assistant_masks" in enc:
-                                    lbls = [t if m else -100 for t, m in zip(ids, enc["assistant_masks"])]
+                                masks = enc.get("assistant_masks")
+                                if masks is not None and (
+                                    any(masks) or not any(mm.get("role") == "assistant" for mm in item)
+                                ):
+                                    lbls = [t if mk else -100 for t, mk in zip(ids, masks)]
                                 else:
-                                    ids, lbls = _manual_chatml_tokenize(self.tokenizer, item)
+                                    # No {% generation %} block in the template → HF returns an
+                                    # all-zero mask. Derive assistant spans from the template itself.
+                                    res = template_assistant_labels(self.tokenizer, item)
+                                    ids, lbls = res if res is not None else _manual_chatml_tokenize(self.tokenizer, item)
                             except Exception:
                                 ids, lbls = _manual_chatml_tokenize(self.tokenizer, item)
                         else:
@@ -375,10 +387,16 @@ class TokenizerActor:
                                     item, tokenize=True, return_dict=True, return_assistant_tokens_mask=True
                                 )
                                 ids = enc["input_ids"]
-                                if "assistant_masks" in enc:
-                                    lbls = [t if m else -100 for t, m in zip(ids, enc["assistant_masks"])]
+                                masks = enc.get("assistant_masks")
+                                if masks is not None and (
+                                    any(masks) or not any(mm.get("role") == "assistant" for mm in item)
+                                ):
+                                    lbls = [t if mk else -100 for t, mk in zip(ids, masks)]
                                 else:
-                                    ids, lbls = _manual_chatml_tokenize(self.tokenizer, item)
+                                    # No {% generation %} block in the template → HF returns an
+                                    # all-zero mask. Derive assistant spans from the template itself.
+                                    res = template_assistant_labels(self.tokenizer, item)
+                                    ids, lbls = res if res is not None else _manual_chatml_tokenize(self.tokenizer, item)
                             except Exception:
                                 ids, lbls = _manual_chatml_tokenize(self.tokenizer, item)
                         else:
@@ -394,6 +412,12 @@ class TokenizerActor:
                 if len(ids) > self.seq_len:
                     ids = ids[:self.seq_len]
                     lbls = lbls[:self.seq_len]
+                    # A long conversation truncated before its first answer
+                    # token has nothing to learn from — it would only spend
+                    # a whole bin of compute (common with long-context SFT
+                    # data, where the answer comes after the document).
+                    if not self.train_on_inputs and all(l == -100 for l in lbls):
+                        continue
 
                 tokenized_items.append((ids, lbls))
 
@@ -484,10 +508,16 @@ class TokenizerActor:
                                 item, tokenize=True, return_dict=True, return_assistant_tokens_mask=True
                             )
                             ids = enc["input_ids"]
-                            if "assistant_masks" in enc:
-                                lbls = [t if m else -100 for t, m in zip(ids, enc["assistant_masks"])]
+                            masks = enc.get("assistant_masks")
+                            if masks is not None and (
+                                any(masks) or not any(mm.get("role") == "assistant" for mm in item)
+                            ):
+                                lbls = [t if mk else -100 for t, mk in zip(ids, masks)]
                             else:
-                                ids, lbls = _manual_chatml_tokenize(self.tokenizer, item)
+                                # No {% generation %} block in the template → HF returns an
+                                # all-zero mask. Derive assistant spans from the template itself.
+                                res = template_assistant_labels(self.tokenizer, item)
+                                ids, lbls = res if res is not None else _manual_chatml_tokenize(self.tokenizer, item)
                         except Exception:
                             ids, lbls = _manual_chatml_tokenize(self.tokenizer, item)
                     else:

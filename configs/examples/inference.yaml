@@ -1,0 +1,6 @@
+# bhaskera-infer: vLLM when available, Hugging Face generate() otherwise.
+model:
+  name: Qwen/Qwen2.5-0.5B-Instruct        # or an export directory from bhaskera-export
+inference:
+  max_new_tokens: 256
+  temperature: 0.7

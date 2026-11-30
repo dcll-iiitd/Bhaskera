@@ -65,7 +65,7 @@ def _normalize_router_logits(router_logits) -> list[torch.Tensor]:
     """
     if isinstance(router_logits, torch.Tensor):
         # Already a single tensor — wrap so callers can always iterate
-        return [router_logits]
+        return [router_logits.reshape(-1, router_logits.shape[-1])]
 
     out: list[torch.Tensor] = []
     for item in router_logits:
@@ -76,7 +76,9 @@ def _normalize_router_logits(router_logits) -> list[torch.Tensor]:
             if isinstance(item[0], torch.Tensor):
                 out.append(item[0])
             # else: unrecognised structure, skip silently
-    return out
+    # Flatten to (T, E): some models emit (B, S, E). The loss below averages
+    # over dim 0, so leaving S in place inflated the loss by a factor of S.
+    return [t.reshape(-1, t.shape[-1]) for t in out]
 
 
 def _infer_logit_kind(logits: torch.Tensor, profile: ModelProfile) -> str:
@@ -127,7 +129,9 @@ def _infer_logit_kind(logits: torch.Tensor, profile: ModelProfile) -> str:
 # Aux loss extraction (public entry point)
 # ---------------------------------------------------------------------------
 
-def extract_aux_loss(out, profile: ModelProfile) -> Optional[torch.Tensor]:
+def extract_aux_loss(
+    out, profile: ModelProfile, token_mask: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
     """
     Pull the auxiliary loss out of the model output.
 
@@ -145,7 +149,7 @@ def extract_aux_loss(out, profile: ModelProfile) -> Optional[torch.Tensor]:
 
     router_logits = getattr(out, "router_logits", None)
     if router_logits is not None:
-        return _load_balancing_loss_from_logits(router_logits, profile)
+        return _load_balancing_loss_from_logits(router_logits, profile, token_mask)
 
     return None
 
@@ -157,6 +161,7 @@ def extract_aux_loss(out, profile: ModelProfile) -> Optional[torch.Tensor]:
 def _load_balancing_loss_from_logits(
     router_logits,
     profile: ModelProfile,
+    token_mask: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
     """
     Switch-Transformer-style load-balancing loss, averaged across layers.
@@ -179,8 +184,16 @@ def _load_balancing_loss_from_logits(
     try:
         per_layer: list[torch.Tensor] = []
 
+        flat_mask = None
+        if token_mask is not None:
+            flat_mask = token_mask.reshape(-1).to(torch.bool)
         for logits in normalized:
             kind = _infer_logit_kind(logits, profile)
+            # Padding tokens are routed too; leaving them in skews both the
+            # dispatch fractions and the mean probabilities.
+            if flat_mask is not None and logits.shape[0] == flat_mask.numel():
+                logits = logits[flat_mask.to(logits.device)]
+            logits = logits.float()
 
             if kind == _KIND_GATE:
                 # Scalar gate: single expert per token, nothing to balance
@@ -289,3 +302,70 @@ def compute_expert_utilization(out, profile: ModelProfile) -> dict:
         logger.debug(f"Expert utilisation computation failed: {e}")
 
     return metrics
+
+
+# ---------------------------------------------------------------------------
+# Router-logit capture (replaces output_router_logits=True)
+# ---------------------------------------------------------------------------
+
+class RouterLogitsCollector:
+    """
+    Capture per-layer router logits with forward hooks on the router modules
+    that introspect.py identified structurally (``profile.router_module_names``).
+
+    Why not ``output_router_logits=True``: that flag makes the HF model
+    compute its own load-balancing loss inside forward, and the shared HF
+    implementation (copied into Mixtral / Qwen2-MoE / OLMoE / ...) slices
+    ``tokens_per_expert[:, E * device_index : ...]`` when an attention mask
+    is given — an empty slice, and a crash, on every GPU except cuda:0. It
+    also duplicates the aux computation Bhaskera does anyway. Capturing the
+    router outputs directly works for every architecture (bare ``[T, E]``
+    logits or tuple-returning gates) and lets Bhaskera mask padding.
+
+    Hooks only record while armed (``with collector.capture():``), which the
+    loop wraps around the forward call only — activation-checkpoint
+    recompute during backward re-runs the routers and must not append.
+    """
+
+    def __init__(self, model: torch.nn.Module, profile: ModelProfile) -> None:
+        self.profile = profile
+        self.logits: list[torch.Tensor] = []
+        self._armed = False
+        self._handles = []
+        routers = tuple(profile.router_module_names)
+        for name, mod in model.named_modules():
+            if any(name == r or name.endswith("." + r) for r in routers):
+                self._handles.append(mod.register_forward_hook(self._hook))
+                mod._bhaskera_router_hook = self._hook  # for fused fp32 routing
+        self.num_routers = len(self._handles)
+
+    def _hook(self, module, args, output) -> None:
+        if not self._armed:
+            return
+        E = self.profile.num_experts
+        cands = [output] if isinstance(output, torch.Tensor) else [
+            t for t in (output if isinstance(output, (tuple, list)) else ())
+            if isinstance(t, torch.Tensor)
+        ]
+        for t in cands:
+            if t.is_floating_point() and t.dim() >= 2 and (E == 0 or t.shape[-1] == E):
+                self.logits.append(t.reshape(-1, t.shape[-1]))
+                return
+
+    def capture(self):
+        import contextlib
+
+        @contextlib.contextmanager
+        def _ctx():
+            self.logits = []
+            self._armed = True
+            try:
+                yield self
+            finally:
+                self._armed = False
+        return _ctx()
+
+    def as_output(self):
+        """Duck-typed stand-in for a model output carrying router_logits."""
+        import types
+        return types.SimpleNamespace(router_logits=list(self.logits))

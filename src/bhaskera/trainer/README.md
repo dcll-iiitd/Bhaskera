@@ -1,150 +1,67 @@
-# src/bhaskera/trainer/
+# `bhaskera.trainer`
 
-Training loop and its direct dependencies — optimizer, LR scheduler, mixed-precision resolution, MoE auxiliary loss, and periodic checkpointing.
-
-This package contains no Ray, no SLURM, and no distributed-init logic. Those live upstream in `launcher/`. The `train()` function takes an already-distributed-wrapped model and a Ray Data shard and runs the loop.
-
-## Module layout
+The training loop and what it directly needs. No Ray / SLURM / process-group setup here (that is `launcher/`): `train()` receives an FSDP2- or DDP-wrapped model and a Ray Data shard.
 
 ```
 trainer/
-├── __init__.py        # re-exports train
-├── loop.py            # train() + per-epoch implementation
-├── moe.py             # aux loss extraction, expert utilisation metrics
-├── optim.py           # AdamW + warmup→cosine scheduler
-├── precision.py       # resolve_autocast_dtype
-└── checkpointing.py   # save_and_prune, maybe_resume wrappers
+├── loop.py               # train(), _run_epoch
+├── packing.py            # padding-free varlen packing + document-isolation probe
+├── moe.py                # router-logit capture (hooks), load-balancing loss, expert-utilisation metrics
+├── optim.py              # optimizer factory (default AdamW / any torch.optim class / plugin) + warmup→cosine
+├── optimizer_registry.py # @register_optimizer
+├── precision.py          # autocast dtype for the DDP path
+├── eval_lifecycle.py     # pause training for evaluation: free memory, offload optimizer, resume data position
+└── checkpointing.py      # save_and_prune / maybe_resume (DCP, see distributed/)
 ```
 
-## Public API
+## `train()`
 
 ```python
 from bhaskera.trainer import train
-
-train(
-    *,
-    model,        # FSDP2-wrapped or DDP-wrapped nn.Module
-    dataset,      # ray.data.Dataset shard from ray.train.get_dataset_shard
-    cfg,          # bhaskera.config.Config
-    profile,     # ModelProfile from introspect.py
-    rank,         # global rank
-    local_rank,   # local GPU index
-    tracker=None, # optional MultiLogger from utils.build_logger
-    world_size=1,
-)
+train(model=..., dataset=..., val_dataset=None, cfg=cfg, profile=profile,
+      rank=rank, local_rank=local_rank, tracker=tracker, world_size=world_size,
+      ray_dataset_shard=shard)
 ```
 
-## `loop.py` — the training loop
+1. Build optimizer + scheduler; resume from the latest complete checkpoint (`checkpoint.enabled`), including the dataset cursor.
+2. Build the throughput tracker (real-token tok/s summed over ranks; see `utils/README.md`).
+3. Resolve the packed-sequence mode once (below).
+4. Epoch loop → `_run_epoch` until `training.max_steps`.
 
-### Entry point
+## One optimizer step (`_run_epoch`)
 
-`train()` is straightforward by design:
+- **Micro-batches** (`gradient_accumulation_steps`): gradient sync is disabled on all but the last (`set_requires_gradient_sync` for FSDP2, `require_backward_grad_sync` for DDP).
+- **Packed rows** are flattened to one varlen row with `cu_seqlens` (see *Packing*).
+- **Loss**: with the fused CE head the model is called with `labels=None` and returns the scalar CE; otherwise HF's loss. The logged `loss` is pure cross-entropy.
+- **MoE aux loss**: router logits captured by forward hooks on the detected routers (no `output_router_logits`, which makes many models compute their own aux loss). Switch-style load-balancing loss, added once with `moe.aux_loss_weight`.
+- **Gradient clipping**: `clip_grad_norm_` (FSDP2 DTensor norm reduced with `full_tensor()` before logging — torch ≤ 2.9 returns it still partial). Non-finite norm → step skipped and logged.
+- **Logging** (rank 0): `loss lr grad_norm [aux] tok/s [pad] peak_mem`, plus tracker metrics, system stats and expert utilisation at their cadences.
+- **Checkpoint / validation / benchmarks** triggers are evaluated together so a due checkpoint folds into an evaluation pause.
 
-1. Build optimizer and scheduler.
-2. `model.train()`.
-3. If checkpointing is enabled, call `maybe_resume(model, optimizer, save_dir)` to load the latest valid checkpoint and get the start step.
-4. Construct a `ThroughputTracker` (params, world size, peak TFLOPS, EMA window, warmup steps) when `cfg.monitoring.metrics.throughput` is enabled.
-5. Log static model metadata (`model/total_params`, `model/trainable_params`, `model/world_size`) at step 0.
-6. Loop over `range(cfg.training.num_epochs)`, calling `_run_epoch(...)` and breaking when `step >= max_steps`.
-7. `tracker.finish()` and final log line.
+## `packing.py` — long-context packing
 
-### Gradient sync toggling — `_set_grad_sync`
+`data.pack_sequences: true` packs conversations into `seq_len` bins with per-document `position_ids` and `seq_idx`. At train time:
 
-Used for gradient accumulation. The function dispatches by wrapper type:
+- `flatten_packed_batch` → `[1, N]` row, `cu_seqlens` (int32), `max_seqlen`; padding dropped; each document's first label masked (`mask_document_starts`) so no document is trained to predict the next one.
+- `verify_packed_attention(model, device)` runs once: in a packed row `[doc1 | doc2]`, `∂ loss(doc2) / ∂ embeddings(doc1)` must be **exactly zero**. It tries three calling conventions and keeps the first that isolates:
+  1. `kwargs` — `cu_seq_lens_q/k`, `max_length_q/k` forwarded to transformers' flash-attention path;
+  2. `position_ids` — transformers infers documents from position resets;
+  3. `kernel` — `install_kernel_varlen` routes the model's own flash-attention entry points (module-level `flash_attn_func`, `_flash_attention_forward`, `ALL_ATTENTION_FUNCTIONS["flash_attention_2"]`) to `flash_attn_varlen_func` inside `varlen_context`, held through forward and backward (activation-checkpoint recompute included).
+- If none isolates, the run stops with an explanation. Non-flash attention (SDPA / eager) uses an explicit 4-D block mask (O(S²) memory).
 
-- **FSDP2** — `set_requires_gradient_sync(model, enabled)` from `torch.distributed._composable.fsdp`. Walks every sharded submodule directly, bypassing PEFT wrappers' `__getattr__` chains.
-- **DDP** — sets `model.require_backward_grad_sync = enabled` (the underlying flag that `DDP.no_sync()` toggles). Direct attribute write avoids the context-manager dance and works through PEFT wrappers that don't delegate `no_sync`. Skipped when `static_graph=True` — DDP's static_graph mode caches the reduction order on iteration 1 and is incompatible with mid-run toggling. The wrap step records the effective flag as `_bhaskera_static_graph` on the DDP wrapper, which is read here.
-- **Other** (single-GPU / CPU) — no-op.
+## `moe.py`
 
-Called with `enabled=False` before every micro-step except the last, then `enabled=True` on the last so the all-reduce fires exactly once per optimizer step.
+- `RouterLogitsCollector` — hooks on `profile.router_module_names`.
+- `extract_aux_loss` — model-provided `aux_loss` attributes first, else the load-balancing loss from captured logits (`[T, E]` full logits, `[T, k]` top-k scores, or tuples, classified by shape against the profile).
+- `compute_expert_utilization` — `expert/load_max|min|std`, `expert/imbalance_ratio`.
 
-### Per-step responsibilities (in `_run_epoch`)
+## `optim.py`
 
-- Forward + backward on each micro-batch.
-- MoE auxiliary loss extraction via `moe.extract_aux_loss(out, profile)` when `profile.is_moe`. Added to the language modelling loss with `cfg.moe.aux_loss_weight`.
-- Gradient clipping when `cfg.training.grad_clip` is set. Steps with grad norm exceeding `cfg.training.max_grad_skip_steps` (interpreted as a threshold in the codebase) are skipped from the optimizer step.
-- Optimizer step + scheduler step + `optimizer.zero_grad()`.
-- Throughput tracker step (`tokens_in_step`, `samples_in_step`, `seq_len`).
-- Periodic logging via the tracker — `system_stats()` and `cuda_memory_stats()` are batched in at the configured cadences.
-- Expert utilisation metrics via `moe.compute_expert_utilization(out, profile)` when MoE and `cfg.moe.log_expert_utilization`.
-- Periodic checkpointing via `save_and_prune(...)`.
+- `training.optimizer.backend: default` — AdamW, `betas=(0.9, 0.95)`, fused on CUDA, weight decay only on ≥ 2-D tensors.
+- `backend: torch` — any `torch.optim` class by `class_name` with `kwargs`.
+- `backend: plugin` — a `@register_optimizer` plugin listed in `plugins.optimizers` (built-in: `muon`, `ademamix`, `adan`, `lion`; `galore` is experimental). See `configs/README.md#optimizers`.
+- Scheduler: linear warmup from 1e-3× over `warmup_steps`, then cosine to `max_steps`.
 
-## `moe.py` — MoE auxiliary loss
+## `eval_lifecycle.py`
 
-Fully architecture-agnostic. All routing decisions are driven by `ModelProfile` (`num_experts`, `num_shared_experts`, `experts_per_token`). No model-name or class-name checks anywhere.
-
-### Router logit shapes
-
-Different MoE architectures emit different tensors in `out.router_logits`:
-
-| Shape | Meaning | Examples |
-|---|---|---|
-| `(T, E_total)` | Full-vocabulary logits — softmax over all routed experts | Mixtral, Qwen2-MoE |
-| `(T, k)` | Top-k selected scores only | Param2 |
-| `(T, 1)` | Scalar gate (rare; binary MoE) | — |
-
-Some models additionally wrap each per-layer entry as `(logits, indices)` tuples instead of bare tensors. `_normalize_router_logits()` unwraps; `_infer_logit_kind()` classifies by the last dimension against profile fields.
-
-### `extract_aux_loss(out, profile)`
-
-1. Returns `None` for dense models.
-2. Tries known attribute names first: `aux_loss`, `router_aux_loss`, `moe_loss`, `load_balancing_loss`. Models that compute the loss themselves are zero-overhead.
-3. Falls back to `_load_balancing_loss_from_logits` if `out.router_logits` is present.
-
-### Load-balancing loss
-
-Switch-Transformer-style, averaged across layers:
-
-```
-loss_layer = N * sum_i( f_i * P_i )
-    f_i = fraction of tokens dispatched to expert i  (no grad)
-    P_i = mean routing probability for expert i      (grad)
-    N   = number of experts in this layer
-```
-
-Branches on the logit kind: for `FULL`, computes `f` via a top-k hard mask and `P` via softmax mean. For `TOPK`, `f` is uniform `1/k` by construction (every column is one selected expert) and the gradient flows through `P`. `GATE` contributes nothing (no inter-expert balancing to learn).
-
-### `compute_expert_utilization(out, profile)`
-
-Returns logging-ready scalars:
-
-- `expert/load_max`, `expert/load_min`, `expert/load_std`
-- `expert/imbalance_ratio` (max/min, omitted when min is zero)
-
-Same architecture-agnostic dispatch as the aux loss. All exceptions are caught and logged at debug — metric collection never breaks training.
-
-## `optim.py` — optimizer and scheduler
-
-### `build_optimizer(model, train_cfg)`
-
-AdamW with decoupled weight decay. Parameters are split into two groups:
-
-- `ndim >= 2` → `weight_decay = train_cfg.weight_decay` (matrices, embeddings stored as 2-D)
-- `ndim == 1` → `weight_decay = 0.0` (biases, LayerNorm/RMSNorm gains)
-
-`fused=True` is set when CUDA is available — ~10–20% faster, compatible with FSDP2 DTensors on torch ≥ 2.4. Betas are `(0.9, 0.95)` — the standard GPT recipe.
-
-### `build_scheduler(optimizer, train_cfg)`
-
-`SequentialLR([LinearLR(warmup), CosineAnnealingLR(decay)], milestones=[warmup_steps])`:
-
-- `LinearLR(start_factor=1e-3, end_factor=1.0, total_iters=warmup_steps)`
-- `CosineAnnealingLR(T_max=max_steps - warmup_steps)`
-
-## `precision.py` — autocast dtype resolution
-
-`resolve_autocast_dtype(cfg, profile)` — used by the DDP path of the training loop to pick the dtype for `torch.autocast`. Priority:
-
-1. `cfg.model.dtype="auto"` → `profile.model_dtype`.
-2. Otherwise → mapped from the string, defaulting to `torch.bfloat16`.
-
-FSDP path does not use this — `MixedPrecisionPolicy` from `bhaskera.distributed.fsdp` is the sole source of mixed-precision truth there.
-
-## `checkpointing.py` — wrappers
-
-Thin compatibility wrappers around `bhaskera.distributed.checkpoint`:
-
-- `save_and_prune(model, optimizer, step, avg_loss, ckpt_cfg, rank, best_ckpts)` — calls `save_checkpoint` from the distributed module, then on rank-0 maintains a `best_ckpts` list sorted by `avg_loss` ascending and trims it to `ckpt_cfg.keep_last_n`. Returns the updated list. Collective: all ranks must call.
-- `maybe_resume(model, optimizer, save_dir)` — scans `save_dir` for `step_<N>` directories and forwards to `load_checkpoint` for the latest. Returns 0 when no candidates exist.
-
-The lower-level atomic-write semantics (`.complete` sentinel, `<path>.tmp` staging, DCP version shim) live in `bhaskera.distributed.checkpoint` — see that README.
+`pause_for_evaluation()` frees training-only allocations (iterator, prefetch, optionally optimizer state to CPU — `evaluation.offload_optimizer`), runs validation / benchmarks on the same wrapped model, restores state and resumes the data stream at the same position.

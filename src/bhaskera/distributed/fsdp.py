@@ -4,8 +4,19 @@ bhaskera.distributed.fsdp
 FSDP2 (torch.distributed._composable.fsdp.fully_shard) wrap + mixed precision.
 
 Design notes:
-  * We call fully_shard three times (experts → layers → root) so that the
-    MoE forward only all-gathers the activated experts, not the full set.
+  * fully_shard is applied layers → root (plus, opt-in, per expert first).
+    Per-expert units do NOT save communication: FSDP2 unshards a unit when
+    its module is called, and the expert loop calls every expert that got
+    tokens — i.e. nearly all of them — so per-expert units only turn one
+    large all-gather per layer into dozens of latency-bound small ones.
+    With fused experts (models/moe_fused.py) each layer's experts are two
+    stacked parameters and the layer is a single, bandwidth-efficient unit.
+  * sharding_strategy maps onto FSDP2's reshard_after_forward:
+      FULL_SHARD    → True   (ZeRO-3: params re-gathered for backward)
+      SHARD_GRAD_OP → False  (ZeRO-2: params stay gathered from forward to
+                              backward; one all-gather per layer per step
+                              instead of two, at the cost of holding one
+                              micro-batch's worth of unsharded layers)
   * MixedPrecisionPolicy is the SINGLE source of mixed-precision truth.
     The training loop no longer wraps forward in torch.autocast.
   * "auto" dtype resolution reads from the ModelProfile produced by
@@ -48,6 +59,13 @@ def wrap_fsdp2(
     fsdp_cfg = cfg.training.distributed.fsdp
     mp_policy = _build_mp_policy(fsdp_cfg, profile, MixedPrecisionPolicy)
     decoder_cls = _resolve_decoder_cls(model, fsdp_cfg, profile)
+    strategy = str(fsdp_cfg.sharding_strategy).upper()
+    reshard = strategy not in ("SHARD_GRAD_OP", "ZERO2")
+    if getattr(fsdp_cfg, "cpu_offload", False):
+        logger.warning("FSDP2: fsdp.cpu_offload is not implemented — parameters stay on GPU")
+    if strategy not in ("FULL_SHARD", "SHARD_GRAD_OP", "ZERO2", "ZERO3"):
+        logger.warning(f"FSDP2: sharding_strategy {strategy!r} is not implemented "
+                       "(no 2-D / hybrid mesh yet) — running FULL_SHARD over all ranks")
 
     # Step 1 — per-expert sharding (MoE only).
     if profile.is_moe and fsdp_cfg.shard_experts_individually and profile.expert_modules:
@@ -59,16 +77,22 @@ def wrap_fsdp2(
             f"(class={profile.expert_module_cls.__name__ if profile.expert_module_cls else 'N/A'})"
         )
 
+    # Step 1b — routers the checkpoint keeps in higher precision.
+    n_hp = _shard_high_precision_routers(model, profile, mp_policy, fully_shard, MixedPrecisionPolicy)
+    if n_hp:
+        logger.info(f"FSDP2: {n_hp} router modules sharded as their own fp32 units "
+                    "(kept fp32 by the checkpoint; compute stays in the model's own precision)")
+
     # Step 2 — per-decoder-layer sharding.
     if decoder_cls is not None:
         layer_count = 0
         for module in model.modules():
             if isinstance(module, decoder_cls):
-                fully_shard(module, mp_policy=mp_policy)
+                fully_shard(module, mp_policy=mp_policy, reshard_after_forward=reshard)
                 layer_count += 1
         logger.info(
             f"FSDP2: per-layer sharding applied to {layer_count} "
-            f"{decoder_cls.__name__} layers"
+            f"{decoder_cls.__name__} layers (reshard_after_forward={reshard})"
         )
     else:
         logger.warning(
@@ -94,6 +118,40 @@ def wrap_fsdp2(
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+def _shard_high_precision_routers(model, profile: ModelProfile, mp_policy, fully_shard,
+                                  MixedPrecisionPolicy) -> int:
+    """
+    Give routers the model loaded in fp32 their own fp32 FSDP unit.
+
+    Models that list their router in ``_keep_in_fp32_modules`` (sigmoid
+    routers with a correction bias, e.g.) load it in fp32 while the rest is
+    bf16. Inside the decoder layer's unit FSDP2 would all-gather it as
+    ``param_dtype`` — the router then computes from bf16-rounded weights,
+    flips near-tied top-k choices, and no longer routes like the inference
+    engine (vLLM keeps these routers fp32), which matters for RL rollouts.
+    A separate unit with ``param_dtype=float32`` keeps the weights exact;
+    ``cast_forward_inputs=False`` / ``output_dtype=None`` leave the model's
+    own casting untouched. Detection is structural: router modules (from
+    introspection) whose own parameters are all fp32 while the policy
+    computes in lower precision.
+    """
+    if mp_policy.param_dtype in (None, torch.float32) or not profile.router_module_names:
+        return 0
+    policy = MixedPrecisionPolicy(param_dtype=torch.float32, reduce_dtype=torch.float32,
+                                  output_dtype=None, cast_forward_inputs=False)
+    routers = set(profile.router_module_names)
+    n = 0
+    for name, mod in model.named_modules():
+        if not any(name == r or name.endswith("." + r) for r in routers):
+            continue
+        params = list(mod.parameters(recurse=True))
+        if params and all(p.dtype == torch.float32 for p in params):
+            fully_shard(mod, mp_policy=policy)
+            mod._bhaskera_fp32_unit = True
+            n += 1
+    return n
+
 
 def _build_mp_policy(fsdp_cfg, profile: ModelProfile, MixedPrecisionPolicy):
     if fsdp_cfg.param_dtype == "auto":

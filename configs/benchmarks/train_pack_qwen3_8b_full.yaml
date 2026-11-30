@@ -1,0 +1,56 @@
+model:
+  name: "Qwen/Qwen3-8B"
+  dtype: "bfloat16"
+  attn_impl: "flash_attention_2"
+  trust_remote_code: false
+  use_liger_kernel: false
+data:
+  name: "ultrachat"
+  seq_len: 2048
+  num_workers: 8
+  tokenized_path: "data/cache/ultrachat_089862e409926a3d"
+  prefetch_batches: 4
+  local_shuffle_buffer_multiplier: 10
+  pack_sequences: true
+lora:
+  enabled: false
+  r: 16
+  alpha: 32
+  dropout: 0.05
+  target_modules: ["auto"]
+  include_experts: false
+  freeze_router: true
+
+training:
+  batch_size: 4
+  grad_accum: 1
+  lr: 1.0e-5
+  max_steps: 30
+  num_epochs: 1
+  warmup_steps: 5
+  max_grad_norm: 1.0
+  seed: 42
+  distributed:
+    strategy: "fsdp"
+    fsdp:
+      sharding_strategy: "FULL_SHARD"
+      param_dtype: "bfloat16"
+      reduce_dtype: "float32"
+      buffer_dtype: "bfloat16"
+      activation_checkpointing: true
+      cpu_offload: false
+      shard_experts_individually: false
+checkpoint:
+  enabled: false
+  save_dir: "checkpoints/qwen3_8b_full"
+logging:
+  tracker: "ray"
+  project: "bhaskera-moe-bench"
+  run_name: "pack_qwen3_8b_full"
+monitoring:
+  dashboard: false
+  metrics:
+    enabled: true
+    throughput: true
+    throughput_window: 5
+    throughput_warmup: 5
