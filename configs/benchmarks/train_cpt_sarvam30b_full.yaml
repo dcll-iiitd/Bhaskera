@@ -1,0 +1,61 @@
+checkpoint:
+  enabled: false
+  save_dir: checkpoints/cpt_sarvam30b_full
+data:
+  local_shuffle_buffer_multiplier: 10
+  name: local_cpt
+  num_workers: 8
+  pack_sequences: false
+  prefetch_batches: 4
+  seq_len: 2048
+  tokenized_path: data/cache/local_cpt_a5e32f329142c846
+  is_cpt: true
+logging:
+  project: bhaskera-moe-bench
+  run_name: cpt_sarvam30b_full
+  tracker: ray
+lora:
+  alpha: 32
+  dropout: 0.05
+  enabled: false
+  freeze_router: true
+  include_experts: false
+  r: 16
+  target_modules:
+  - auto
+model:
+  attn_impl: flash_attention_2
+  dtype: bfloat16
+  name: sarvamai/sarvam-30b
+  trust_remote_code: true
+  use_liger_kernel: false
+moe:
+  aux_loss_weight: 0.01
+  freeze_router: true
+  log_expert_utilization: false
+monitoring:
+  dashboard: false
+  metrics:
+    enabled: true
+    throughput: true
+    throughput_warmup: 5
+    throughput_window: 5
+training:
+  batch_size: 4
+  distributed:
+    fsdp:
+      activation_checkpointing: true
+      buffer_dtype: bfloat16
+      cpu_offload: false
+      param_dtype: bfloat16
+      reduce_dtype: float32
+      shard_experts_individually: false
+      sharding_strategy: FULL_SHARD
+    strategy: fsdp
+  grad_accum: 1
+  lr: 1.0e-05
+  max_grad_norm: 1.0
+  max_steps: 40
+  num_epochs: 1
+  seed: 42
+  warmup_steps: 5

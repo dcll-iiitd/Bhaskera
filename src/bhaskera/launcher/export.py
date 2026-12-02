@@ -137,8 +137,10 @@ def main(argv: list[str] | None = None) -> None:
 
     # No GPU needed: flash-attn refuses to initialise without CUDA, and the
     # attention kernel choice does not affect parameter names or values.
+    # "eager" rather than "sdpa": every architecture implements it (Gemma-2,
+    # for one, rejects SDPA because of its attention soft-capping).
     if not torch.cuda.is_available():
-        cfg.model.attn_impl = "sdpa"
+        cfg.model.attn_impl = "eager"
     model, _ = build_model(cfg, torch.device("cpu"))
     peft = _is_peft(model)
     if args.lora != "merged" and not peft:

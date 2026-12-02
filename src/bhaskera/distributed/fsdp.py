@@ -67,6 +67,9 @@ def wrap_fsdp2(
         logger.warning(f"FSDP2: sharding_strategy {strategy!r} is not implemented "
                        "(no 2-D / hybrid mesh yet) — running FULL_SHARD over all ranks")
 
+    # Step 0 — small modules the checkpoint keeps in fp32 get fp32 units.
+    _shard_high_precision_modules(model, profile, mp_policy, fully_shard, MixedPrecisionPolicy)
+
     # Step 1 — per-expert sharding (MoE only).
     if profile.is_moe and fsdp_cfg.shard_experts_individually and profile.expert_modules:
         for expert in profile.expert_modules:
@@ -76,12 +79,6 @@ def wrap_fsdp2(
             f"{len(profile.expert_modules)} expert modules "
             f"(class={profile.expert_module_cls.__name__ if profile.expert_module_cls else 'N/A'})"
         )
-
-    # Step 1b — routers the checkpoint keeps in higher precision.
-    n_hp = _shard_high_precision_routers(model, profile, mp_policy, fully_shard, MixedPrecisionPolicy)
-    if n_hp:
-        logger.info(f"FSDP2: {n_hp} router modules sharded as their own fp32 units "
-                    "(kept fp32 by the checkpoint; compute stays in the model's own precision)")
 
     # Step 2 — per-decoder-layer sharding.
     if decoder_cls is not None:
@@ -103,6 +100,26 @@ def wrap_fsdp2(
     # Step 3 — root.
     fully_shard(model, mp_policy=mp_policy)
 
+    # Experts still running as the model's own per-expert loop: a rank only
+    # computes gradients for the experts its tokens were routed to, and FSDP2
+    # by default reduce-scatters only parameters that got a gradient — so
+    # ranks issue reduce-scatters of different sizes, the collectives
+    # misalign, and later all-gathers return mixed-up weights (measured:
+    # recomputed layers saw weights assembled from 5 of 8 ranks' shards) or
+    # the job hangs. Zero gradients for unused parameters keep every rank's
+    # collectives identical — FSDP2's equivalent of DDP's
+    # find_unused_parameters, keyed on the same structural condition.
+    if profile.is_moe and profile.expert_modules:
+        if hasattr(model, "set_reduce_scatter_unused_params"):
+            model.set_reduce_scatter_unused_params(True)
+            logger.info("FSDP2: per-expert loops remain — reduce-scattering zero gradients for "
+                        "unused experts so every rank's collectives match")
+        else:
+            logger.warning(
+                "FSDP2: this PyTorch has no set_reduce_scatter_unused_params; experts running "
+                "as the model's own loop can leave ranks with different gradients and hang. "
+                "Use moe.expert_backend: auto (fused experts) or strategy: ddp.")
+
     # Activation checkpointing.
     if fsdp_cfg.activation_checkpointing:
         apply_activation_checkpointing(model, profile, decoder_cls)
@@ -119,38 +136,79 @@ def wrap_fsdp2(
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _shard_high_precision_routers(model, profile: ModelProfile, mp_policy, fully_shard,
+# Largest module (in elements) given its own fp32 unit. Routers are
+# experts x hidden (~0.5 M for 128 x 4096); a large fp32 module stays in its
+# decoder layer's unit (gathered in param_dtype) instead.
+_MAX_REPLICATED_NUMEL = 16 * 1024 * 1024
+
+
+def high_precision_modules(model: nn.Module, param_dtype) -> tuple[list, list]:
+    """
+    Modules whose own parameters the checkpoint keeps in fp32 while training
+    computes in a lower precision — found by dtype, not by name or role.
+
+    Typical sources: ``_keep_in_fp32_modules`` (sigmoid routers with a
+    correction bias, some norms / gates). Returns ``(kept, too_large)``:
+    lists of ``(name, module)``; nested matches are folded into their
+    outermost matching module.
+    """
+    if param_dtype in (None, torch.float32):
+        return [], []
+    # Only exceptions count: a model stored in fp32 overall (fp32 master
+    # weights with a bf16 compute policy) has nothing "kept" in fp32.
+    total = fp32 = 0
+    for p in model.parameters():
+        total += p.numel()
+        fp32 += p.numel() if p.dtype == torch.float32 else 0
+    if not total or fp32 * 2 >= total:
+        return [], []
+    kept, large, taken = [], [], []
+    for name, mod in model.named_modules():
+        if not name or any(name.startswith(t + ".") for t in taken):
+            continue
+        own = list(mod.parameters(recurse=False))
+        allp = list(mod.parameters(recurse=True))
+        if not own or not allp or not all(p.dtype == torch.float32 for p in allp):
+            continue
+        if not all(p.is_floating_point() for p in allp):
+            continue
+        numel = sum(p.numel() for p in allp)
+        (kept if numel <= _MAX_REPLICATED_NUMEL else large).append((name, mod))
+        taken.append(name)
+    return kept, large
+
+
+def _shard_high_precision_modules(model, profile: ModelProfile, mp_policy, fully_shard,
                                   MixedPrecisionPolicy) -> int:
     """
-    Give routers the model loaded in fp32 their own fp32 FSDP unit.
+    Give modules the checkpoint keeps in fp32 their own fp32 FSDP unit.
 
-    Models that list their router in ``_keep_in_fp32_modules`` (sigmoid
-    routers with a correction bias, e.g.) load it in fp32 while the rest is
-    bf16. Inside the decoder layer's unit FSDP2 would all-gather it as
-    ``param_dtype`` — the router then computes from bf16-rounded weights,
-    flips near-tied top-k choices, and no longer routes like the inference
-    engine (vLLM keeps these routers fp32), which matters for RL rollouts.
-    A separate unit with ``param_dtype=float32`` keeps the weights exact;
-    ``cast_forward_inputs=False`` / ``output_dtype=None`` leave the model's
-    own casting untouched. Detection is structural: router modules (from
-    introspection) whose own parameters are all fp32 while the policy
-    computes in lower precision.
+    A model that keeps e.g. its router in fp32 (``_keep_in_fp32_modules``)
+    would otherwise be all-gathered as ``param_dtype`` inside the decoder
+    layer's unit; bf16-rounded router weights flip near-tied top-k choices
+    and route differently from the inference engine (vLLM keeps them fp32),
+    which matters for RL rollouts. A separate unit with
+    ``param_dtype=float32`` keeps the weights exact; ``cast_forward_inputs=
+    False`` / ``output_dtype=None`` leave the model's own casting untouched.
+    Detection is by dtype (``high_precision_modules``), never by name.
     """
-    if mp_policy.param_dtype in (None, torch.float32) or not profile.router_module_names:
+    kept, large = high_precision_modules(model, mp_policy.param_dtype)
+    for name, _ in large:
+        logger.warning(f"FSDP2: {name} is kept in fp32 by the checkpoint but is large; it is "
+                       f"sharded with its decoder layer and gathered as {mp_policy.param_dtype}")
+    if not kept:
         return 0
     policy = MixedPrecisionPolicy(param_dtype=torch.float32, reduce_dtype=torch.float32,
                                   output_dtype=None, cast_forward_inputs=False)
     routers = set(profile.router_module_names)
-    n = 0
-    for name, mod in model.named_modules():
-        if not any(name == r or name.endswith("." + r) for r in routers):
-            continue
-        params = list(mod.parameters(recurse=True))
-        if params and all(p.dtype == torch.float32 for p in params):
-            fully_shard(mod, mp_policy=policy)
-            mod._bhaskera_fp32_unit = True
-            n += 1
-    return n
+    n_r = 0
+    for name, mod in kept:
+        fully_shard(mod, mp_policy=policy)
+        mod._bhaskera_fp32_unit = True
+        n_r += any(name == r or name.endswith("." + r) for r in routers)
+    logger.info(f"FSDP2: {len(kept)} modules kept in fp32 by the checkpoint ({n_r} routers) "
+                "sharded as their own fp32 units")
+    return len(kept)
 
 
 def _build_mp_policy(fsdp_cfg, profile: ModelProfile, MixedPrecisionPolicy):

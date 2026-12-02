@@ -6,7 +6,7 @@ Everything needed to install Bhaskera, train, export, serve and run inference. D
 - [Running on one machine, several machines, or SLURM](#running-on-one-machine-several-machines-or-slurm)
 - [Command-line tools](#command-line-tools)
 - [Configuration](#configuration)
-- [Workflows](#workflows): SFT · long-context SFT · continual pre-training · QLoRA · optimizers · evaluation
+- [Workflows](#workflows): SFT · long-context SFT · continual pre-training · LoRA · QLoRA · optimizers · evaluation
 - [MoE models](#moe-models)
 - [Export, serving and RL weight sync](#export-serving-and-rl-weight-sync)
 - [Inference](#inference)
@@ -124,12 +124,12 @@ One YAML per run with only the keys you change; everything else takes its defaul
 
 | Section | What it controls |
 |---|---|
-| `model` | `name`, `dtype`, `attn_impl` (`flash_attention_2` / `sdpa` / `eager`), `trust_remote_code`, `use_liger_kernel`, `quantization` (`none` / `qlora`), `fused_linear_ce` (default `true`) |
+| `model` | `name`, `dtype`, `attn_impl` (`flash_attention_2` / `sdpa` / `eager`), `trust_remote_code`, `use_liger_kernel` (`auto` = only where the fused linear-CE head cannot be used; `true` / `false`), `quantization` (`none` / `qlora`), `fused_linear_ce` (default `true`) |
 | `data` | dataset `name` / `format` / paths, `seq_len`, `pack_sequences`, `is_cpt`, `tokenized_path`, `val_tokenized_path` |
 | `lora` | `enabled`, `r`, `alpha`, `dropout`, `target_modules` (`["auto"]` = introspected), `include_experts`, `freeze_router`, `modules_to_save` |
 | `moe` | `aux_loss_weight`, `expert_backend` (`auto` / `grouped_mm` / `loop` / `native`), `router_dtype`, `log_expert_utilization` |
 | `training` | batch size, `grad_accum`, LR schedule, `max_steps`, `max_grad_norm`, `optimizer`, `distributed` (`strategy: fsdp\|ddp` + `fsdp` / `ddp` blocks) |
-| `checkpoint` | DCP checkpoints, `keep_last_n`, `export_hf` (write a servable HF dir at the end) |
+| `checkpoint` | DCP checkpoints, `keep_last_n` (newest N complete checkpoints kept), `export_hf` (write a servable HF dir at the end). Restarting a run with the same `save_dir` resumes from the newest complete checkpoint — weights, optimizer state and data position |
 | `logging` | `tracker` (`ray` / `mlflow` / `wandb` / list / `none`), `ray_report_every_n_steps` |
 | `evaluation` | validation metrics and LM benchmarks, `offload_optimizer` |
 | `monitoring` | Ray Dashboard, metric cadences, throughput window / warm-up |
@@ -167,13 +167,17 @@ Fused linear-CE is what makes long sequences fit: without it, `[T, vocab]` fp32 
 
 Raw text, one `{"text": ...}` per line — documents are joined with EOS and cut into full `seq_len` chunks, so every token is trained on. Example: [`configs/examples/cpt.yaml`](../configs/examples/cpt.yaml).
 
+### LoRA
+
+`lora.enabled: true` with `r` (rank), `alpha` (the update is scaled by `alpha / r`; `alpha = 2r` is a common choice), `dropout`, and `target_modules` — `["auto"]` finds the attention and MLP projections structurally, or list module names (`[q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]` for Llama / Qwen / Mistral). `modules_to_save` trains whole modules alongside the adapters (e.g. `embed_tokens` and `lm_head` when adding tokens). LoRA usually wants ~10× the full fine-tuning learning rate (1e-4 – 3e-4). Every option, annotated: [`configs/examples/lora_hyperparameters.yaml`](../configs/examples/lora_hyperparameters.yaml).
+
 ### QLoRA
 
 `model.quantization: qlora` + `training.distributed.strategy: ddp` (NF4 base from BitsAndBytes, full-precision adapters; `pip install bitsandbytes`). FSDP2 cannot shard 4-bit weights, so the combination with FSDP fails fast. Example: [`configs/examples/qlora.yaml`](../configs/examples/qlora.yaml).
 
 ### Optimizers
 
-Default: fused AdamW (betas 0.9 / 0.95, weight decay on ≥ 2-D tensors), linear warm-up then cosine decay. Any `torch.optim` class works by name (`backend: torch`), and Bhaskera ships research optimizers as plugins (`backend: plugin`): **Muon** (FSDP2- and MoE-aware hybrid Muon + AdamW), **AdEMAMix**, **Adan**, **Lion** and (experimental) **GaLore**. The full list of native optimizers, plugin options and how to write your own: [configs/README.md § Optimizers](../configs/README.md#optimizers); ready configs in [`configs/examples/optimizers/`](../configs/examples/optimizers).
+Default: fused AdamW (betas 0.9 / 0.95 unless set in `training.optimizer.kwargs`, weight decay on ≥ 2-D tensors), linear warm-up then cosine decay. Any `torch.optim` class works by name (`backend: torch`), and Bhaskera ships research optimizers as plugins (`backend: plugin`): **Muon** (FSDP2- and MoE-aware hybrid Muon + AdamW), **AdEMAMix**, **Adan**, **Lion** and (experimental) **GaLore**. The full list of native optimizers, plugin options and how to write your own: [configs/README.md § Optimizers](../configs/README.md#optimizers); ready configs in [`configs/examples/optimizers/`](../configs/examples/optimizers).
 
 ### In-training evaluation
 
@@ -191,7 +195,7 @@ Validation needs `data.val_tokenized_path`; benchmarks load from HF `datasets`. 
 
 - **Per-expert `nn.ModuleList` blocks** (common in remote code: Param2, Sarvam, …) are replaced at load time, block by block, with sorted token dispatch + one grouped GEMM per projection (`torch._grouped_mm`) — only after the inferred plan (expert MLP form, routing rule incl. scaling factors, shared experts) reproduces the block's own output on a probe. Blocks that do not verify keep their native forward and the log says why.
 - **Stacked-expert blocks** (transformers 5: Qwen-MoE, OLMoE, DeepSeek, …) run transformers' own `grouped_mm` experts.
-- **Routers** are found structurally (weight rows == `num_experts`), frozen under LoRA by default, and kept in fp32 under FSDP2 when the checkpoint stores them in fp32 — training routes exactly like vLLM.
+- **Routers** are found structurally (weight rows == `num_experts`), frozen under LoRA by default (`lora.freeze_router`; for full fine-tuning `moe.freeze_router`, default off), and kept in fp32 under FSDP2 when the checkpoint stores them in fp32 — training routes exactly like vLLM.
 - **Aux loss**: router logits are captured by hooks; the Switch-style load-balancing loss is added once with `moe.aux_loss_weight`. The logged `loss` is pure cross-entropy.
 - **LoRA**: auto targets exclude experts unless `lora.include_experts: true`.
 - `moe.expert_backend: native` disables both fast paths.

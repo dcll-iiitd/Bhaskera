@@ -11,16 +11,12 @@ Changes vs v1:
 from __future__ import annotations
 
 import logging
+import math
 
 import torch
 import torch.distributed as dist
 from torch.optim import AdamW
-from torch.optim.lr_scheduler import (
-    CosineAnnealingLR,
-    LinearLR,
-    LRScheduler,
-    SequentialLR,
-)
+from torch.optim.lr_scheduler import LambdaLR, LRScheduler
 
 from .optimizer_registry import OPTIMIZER_REGISTRY
 
@@ -57,12 +53,17 @@ def build_optimizer(model: torch.nn.Module, train_cfg) -> torch.optim.Optimizer:
         if dist.is_initialized() and dist.get_rank() == 0:
             logger.info("Optimizer: AdamW (Default) | Source: bhaskera.trainer.optim")
             
-        return AdamW(
-            param_groups,
-            lr=train_cfg.lr,
-            betas=(0.9, 0.95),
-            fused=fused,
-        )
+        # training.optimizer.kwargs (betas, eps, lr, weight_decay, ...) apply to
+        # the default AdamW too; they were silently ignored before.
+        kw = dict(getattr(opt_cfg, "kwargs", None) or {}) if opt_cfg is not None else {}
+        if "weight_decay" in kw:
+            param_groups[0]["weight_decay"] = float(kw.pop("weight_decay"))   # the >= 2-D group
+        if "betas" in kw:
+            kw["betas"] = tuple(kw["betas"])
+        kw.setdefault("lr", train_cfg.lr)
+        kw.setdefault("betas", (0.9, 0.95))
+        kw.setdefault("fused", fused)
+        return AdamW(param_groups, **kw)
 
     elif opt_cfg.backend == "torch":
         cls_name = opt_cfg.class_name
@@ -115,20 +116,30 @@ def build_optimizer(model: torch.nn.Module, train_cfg) -> torch.optim.Optimizer:
         raise ValueError(f"Unknown optimizer backend: {opt_cfg.backend}")
 
 
-def build_scheduler(optimizer: torch.optim.Optimizer, train_cfg) -> LRScheduler:
-    """Linear warmup → cosine decay."""
-    warmup = LinearLR(
-        optimizer,
-        start_factor=1e-3,
-        end_factor=1.0,
-        total_iters=max(1, train_cfg.warmup_steps),
-    )
-    cosine = CosineAnnealingLR(
-        optimizer,
-        T_max=max(1, train_cfg.max_steps - train_cfg.warmup_steps),
-    )
-    return SequentialLR(
-        optimizer,
-        schedulers=[warmup, cosine],
-        milestones=[train_cfg.warmup_steps],
-    )
+def _lr_factor(step: int, warmup_steps: int, max_steps: int) -> float:
+    """Linear warm-up from 0.1% to 100% over ``warmup_steps``, then cosine to 0 at ``max_steps``."""
+    if warmup_steps > 0 and step < warmup_steps:
+        return 1e-3 + (1.0 - 1e-3) * step / warmup_steps
+    progress = min(1.0, (step - warmup_steps) / max(1, max_steps - warmup_steps))
+    return 0.5 * (1.0 + math.cos(math.pi * progress))
+
+
+def build_scheduler(optimizer: torch.optim.Optimizer, train_cfg, start_step: int = 0) -> LRScheduler:
+    """
+    Linear warm-up -> cosine decay, as a closed-form function of the step.
+
+    ``start_step`` positions the schedule after a checkpoint resume, so step N
+    gets the same learning rate whether or not the run was interrupted. (The
+    previous chained LinearLR -> CosineAnnealingLR restarted at step 0 on
+    resume — re-warming and replaying the whole schedule.)
+    """
+    warmup = max(0, int(train_cfg.warmup_steps))
+    total = int(train_cfg.max_steps)
+    factor = lambda s: _lr_factor(s, warmup, total)   # noqa: E731
+    sched = LambdaLR(optimizer, factor)
+    if start_step:
+        sched.last_epoch = int(start_step)
+        for group, base in zip(optimizer.param_groups, sched.base_lrs):
+            group["lr"] = base * factor(int(start_step))
+        sched._last_lr = [g["lr"] for g in optimizer.param_groups]
+    return sched

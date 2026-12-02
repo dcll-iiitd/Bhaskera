@@ -215,3 +215,18 @@ def test_every_native_torch_optimizer_builds_and_steps(cls):
     x = torch.randint(0, 64, (2, 8))
     model(input_ids=x, labels=x).loss.backward()
     opt.step()
+
+
+def test_default_adamw_honours_optimizer_kwargs():
+    """training.optimizer.kwargs reach the default fused-AdamW backend (betas, eps, weight decay)."""
+    import types
+    from bhaskera.trainer.optim import build_optimizer
+    m = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.LayerNorm(4))
+    cfg = types.SimpleNamespace(lr=1e-3, weight_decay=0.0, optimizer=types.SimpleNamespace(
+        backend="default", kwargs={"betas": [0.8, 0.99], "eps": 1e-6, "weight_decay": 0.1}))
+    opt = build_optimizer(m, cfg)
+    g_decay, g_nodecay = opt.param_groups
+    assert g_decay["betas"] == (0.8, 0.99) and g_decay["eps"] == 1e-6 and g_decay["lr"] == 1e-3
+    assert g_decay["weight_decay"] == 0.1 and g_nodecay["weight_decay"] == 0.0
+    cfg.optimizer.kwargs = {}
+    assert build_optimizer(m, cfg).param_groups[0]["betas"] == (0.9, 0.95)   # unchanged default

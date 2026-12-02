@@ -50,9 +50,27 @@ def _maybe_apply_liger_kernel(model: torch.nn.Module, cfg) -> bool:
     package, unsupported architecture, or internal Liger error is downgraded
     to a warning so training continues on the vanilla HF implementation.
     """
-    if not getattr(cfg.model, "use_liger_kernel", True):
-        logger.info("Liger Kernel disabled via config (model.use_liger_kernel=false).")
+    mode = getattr(cfg.model, "use_liger_kernel", "auto")
+    if mode is False or str(mode).lower() == "false":
         return False
+    if not torch.cuda.is_available():
+        # Liger's kernels are Triton (GPU-only); patching a CPU build breaks its forward.
+        if mode is True or str(mode).lower() == "true":
+            logger.warning("model.use_liger_kernel=true but no GPU is available — Liger not applied.")
+        return False
+    if str(mode).lower() == "auto":
+        # Measured on H100 (docs/BENCHMARKS.md): with Bhaskera's fused linear-CE head
+        # in place, Liger's kernels cost 6-16% throughput; where that head cannot be
+        # used (e.g. soft-capped logits), Liger's own fused loss saves most of the
+        # logits memory and is faster. So: Liger only where the fused head is blocked.
+        from .fused_ce import fused_ce_blocker
+        reason = fused_ce_blocker(model, cfg)
+        if reason is None:
+            logger.info("Liger Kernel not applied (use_liger_kernel=auto): Bhaskera's fused "
+                        "linear-CE head covers the loss.")
+            return False
+        logger.info(f"Liger Kernel requested by use_liger_kernel=auto: fused linear-CE "
+                    f"unavailable ({reason}).")
 
     try:
         from liger_kernel.transformers import _apply_liger_kernel_to_instance
@@ -61,7 +79,7 @@ def _maybe_apply_liger_kernel(model: torch.nn.Module, cfg) -> bool:
             "liger-kernel is not installed — falling back to the standard "
             "HuggingFace kernels. Install with `pip install liger-kernel` "
             "(or re-run setup.sh) to enable Triton-fused RMSNorm/RoPE/SwiGLU/"
-            "CrossEntropy and unlock ~20% throughput / ~60% memory savings."
+            "CrossEntropy kernels."
         )
         return False
 
@@ -253,5 +271,9 @@ def build_model(cfg, device: torch.device) -> Tuple[torch.nn.Module, ModelProfil
     if cfg.lora.enabled:
         from .lora import apply_lora
         model = apply_lora(model, cfg, profile)
+    elif profile.is_moe and getattr(cfg.moe, "freeze_router", False):
+        # Full fine-tuning with frozen routers (LoRA has lora.freeze_router).
+        from .lora import _freeze_router_weights
+        _freeze_router_weights(model, profile)
 
     return model, profile

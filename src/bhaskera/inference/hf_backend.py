@@ -37,7 +37,9 @@ class HFBackend:
         trust = bool(getattr(cfg.model, "trust_remote_code", False))
         attn = getattr(cfg.model, "attn_impl", None)
         if not torch.cuda.is_available() and attn and attn.startswith("flash"):
-            attn = "sdpa"
+            # No FlashAttention without CUDA: let transformers pick its default
+            # (SDPA where the model supports it, eager otherwise — e.g. Gemma-2).
+            attn = None
         if trust:
             restore_removed_helpers()
         mcfg = AutoConfig.from_pretrained(model_name, trust_remote_code=trust,

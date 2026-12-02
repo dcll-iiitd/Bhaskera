@@ -199,6 +199,9 @@ def train(
     if ckpt_cfg.enabled:
         step, _resume_meta = maybe_resume(model, optimizer, ckpt_cfg.save_dir)
         model.train()
+        if step:
+            # Continue the learning-rate schedule at the resumed step.
+            scheduler = build_scheduler(optimizer, train_cfg, start_step=step)
 
     # Restore dataset cursor from checkpoint so the iterator can be
     # fast-forwarded to the exact position the run was interrupted at.

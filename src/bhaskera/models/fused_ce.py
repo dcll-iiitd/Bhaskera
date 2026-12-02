@@ -94,23 +94,30 @@ def find_head(model: nn.Module) -> Optional[nn.Module]:
     return getter() if callable(getter) else None
 
 
-def maybe_enable_fused_ce(model: nn.Module, cfg) -> bool:
-    """Swap the LM head to the fused-CE subclass when it is safe to do so."""
+def fused_ce_blocker(model: nn.Module, cfg) -> Optional[str]:
+    """Why Bhaskera's fused linear-CE head cannot be used on this model (None if it can)."""
     if not getattr(cfg.model, "fused_linear_ce", True):
-        return False
+        return "model.fused_linear_ce is false"
     head = find_head(model)
     if type(head) is not nn.Linear:
-        logger.info(
-            f"Fused linear-CE skipped: output embedding is "
-            f"{type(head).__name__ if head is not None else None}, not a plain nn.Linear."
-        )
-        return False
+        return (f"output embedding is {type(head).__name__ if head is not None else None}, "
+                "not a plain nn.Linear")
     config = getattr(_unwrap(model), "config", None)
     for attr in _LOGIT_POSTPROCESS_ATTRS:
         v = getattr(config, attr, None)
         if v not in (None, 0, 1, 1.0, False):
-            logger.info(f"Fused linear-CE skipped: config.{attr}={v} post-processes logits.")
-            return False
+            return f"config.{attr}={v} post-processes logits"
+    return None
+
+
+def maybe_enable_fused_ce(model: nn.Module, cfg) -> bool:
+    """Swap the LM head to the fused-CE subclass when it is safe to do so."""
+    reason = fused_ce_blocker(model, cfg)
+    if reason is not None:
+        if getattr(cfg.model, "fused_linear_ce", True):
+            logger.info(f"Fused linear-CE skipped: {reason}.")
+        return False
+    head = find_head(model)
     head.__class__ = _FusedCEHead
     logger.info("Fused linear-CE enabled on the LM head (no [B, T, vocab] logits in training).")
     return True

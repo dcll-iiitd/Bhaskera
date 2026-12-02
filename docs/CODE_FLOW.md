@@ -165,7 +165,7 @@ win. An existing old-style MLflow file store is still served, with a migration h
 
 ## YAML Configuration Options
 
-Every key, its default and its meaning is in [`configs/reference.yaml`](../configs/reference.yaml) — kept equal to `src/bhaskera/config.py` by a test, so it is the one place to look. Two keys are parsed but not used yet: `moe.router_z_loss_weight` and `training.max_grad_skip_steps`; `moe.freeze_router` is superseded by `lora.freeze_router`. `fsdp.sharding_strategy: HYBRID_SHARD` and `fsdp.cpu_offload` warn that they are not implemented.
+Every key, its default and its meaning is in [`configs/reference.yaml`](../configs/reference.yaml) — kept equal to `src/bhaskera/config.py` by a test, so it is the one place to look. Two keys are parsed but not used yet: `moe.router_z_loss_weight` and `training.max_grad_skip_steps`; `moe.freeze_router` freezes routers in full fine-tuning (LoRA runs use `lora.freeze_router`). `fsdp.sharding_strategy: HYBRID_SHARD` and `fsdp.cpu_offload` warn that they are not implemented.
 
 ## Built-In Registries and Extension Options
 

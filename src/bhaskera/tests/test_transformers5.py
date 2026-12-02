@@ -126,3 +126,26 @@ def test_remote_compat_restores_and_maps():
             return self.model.embed
 
     assert M()._tied_weights_keys == {"lm_head.weight": "model.embed.weight"}
+
+
+@pytest.mark.parametrize("freeze", [False, True])
+def test_full_finetune_router_freezing_follows_moe_freeze_router(tiny_olmoe, freeze):
+    """moe.freeze_router controls routers in full fine-tuning (default: trainable)."""
+    from bhaskera.config import _dict_to_config
+    from bhaskera.models import build_model
+
+    raw = {"model": {"name": tiny_olmoe, "dtype": "float32", "attn_impl": "sdpa",
+                     "use_liger_kernel": False},
+           "lora": {"enabled": False},
+           "training": {"distributed": {"strategy": "ddp"}}}
+    if freeze:
+        raw["moe"] = {"freeze_router": True}
+    cfg = _dict_to_config(raw)
+    model, prof = build_model(cfg, torch.device("cpu"))
+    routers = [p for n, p in model.named_parameters()
+               if any(n.startswith(r + ".") for r in prof.router_module_names)]
+    assert routers
+    assert all(p.requires_grad != freeze for p in routers)
+    others = [p for n, p in model.named_parameters()
+              if not any(n.startswith(r + ".") for r in prof.router_module_names)]
+    assert all(p.requires_grad for p in others)

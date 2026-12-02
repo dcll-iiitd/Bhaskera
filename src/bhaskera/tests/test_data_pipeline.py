@@ -291,6 +291,7 @@ def test_parser_applies_every_config_field(tmp_path, monkeypatch):
     raw["training"]["distributed"]["strategy"] = "ddp"
     raw["model"]["quantization"] = "none"
     raw["logging"]["tracker"] = "none"
+    raw["model"]["use_liger_kernel"] = True          # enum field: true | false | auto (default auto)
     f = tmp_path / "all.yaml"
     f.write_text(yaml.safe_dump(raw))
     monkeypatch.chdir(tmp_path)
@@ -309,3 +310,49 @@ def test_parser_applies_every_config_field(tmp_path, monkeypatch):
                 missing.append(".".join(trail + (k,)))
     walk(raw, got, ())
     assert not missing, f"fields not read from YAML: {missing}"
+
+
+def test_different_local_files_never_share_a_cache(tmp_path, monkeypatch):
+    """Same model/settings, different raw files -> separate caches; same files -> cache hit."""
+    import os
+    import types
+    from bhaskera.data import tokenize as T
+
+    writes = []
+
+    class _FakeDs:
+        def write_parquet(self, path, **_):
+            os.makedirs(path, exist_ok=True)
+            open(os.path.join(path, "part-0.parquet"), "wb").write(b"x")
+            writes.append(path)
+
+        def count(self):
+            return 1
+
+    monkeypatch.setattr(T, "_apply_map_batches", lambda ds, cfg, col: _FakeDs())
+    data = types.SimpleNamespace(cache_dir=str(tmp_path / "cache"), seq_len=128, format=None,
+                                 format_options=None, is_cpt=True, pack_sequences=False,
+                                 train_on_inputs=None, overwrite_cache=False,
+                                 tokenize_compression=None)
+    cfg = types.SimpleNamespace(model=types.SimpleNamespace(name="m"), data=data)
+
+    a, b = tmp_path / "a.jsonl", tmp_path / "b.jsonl"
+    a.write_text('{"text": "one"}\n')
+    b.write_text('{"text": "two, longer"}\n')
+    pa = T.persist_tokenized(None, cfg, "text", "local_cpt", source=T.source_fingerprint([str(a)]))
+    pb = T.persist_tokenized(None, cfg, "text", "local_cpt", source=T.source_fingerprint([str(b)]))
+    pa2 = T.persist_tokenized(None, cfg, "text", "local_cpt", source=T.source_fingerprint([str(a)]))
+    assert pa != pb                    # different corpus -> its own cache
+    assert pa2 == pa and len(writes) == 2   # same corpus -> cache hit, nothing rewritten
+
+
+def test_use_liger_kernel_accepts_true_false_auto(tmp_path):
+    from bhaskera.config import load_config
+    for raw, want in (("true", True), ("false", False), ("auto", "auto"), ("", "auto")):
+        p = tmp_path / f"c{want}.yaml"
+        p.write_text("model:\n  name: m\n" + (f"  use_liger_kernel: {raw}\n" if raw else ""))
+        assert load_config(str(p)).model.use_liger_kernel == want
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("model:\n  name: m\n  use_liger_kernel: maybe\n")
+    with pytest.raises(ValueError):
+        load_config(str(bad))

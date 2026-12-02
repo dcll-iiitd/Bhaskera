@@ -4,9 +4,9 @@
 
 # Bhaskera
 
-**Distributed fine-tuning for dense and Mixture-of-Experts LLMs in plain PyTorch**
+### Distributed fine-tuning for dense and Mixture-of-Experts LLMs, in plain PyTorch
 
-*From 64k-token packed SFT to vLLM serving — one YAML file, no model-specific code.*
+*Long-context packing, verified MoE kernels and vLLM weight sync — one YAML file, no model-specific code.*
 
 [![Tests](https://github.com/dcll-iiitd/Bhaskera/actions/workflows/tests.yml/badge.svg)](https://github.com/dcll-iiitd/Bhaskera/actions/workflows/tests.yml)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
@@ -17,7 +17,7 @@
 [![vLLM](https://img.shields.io/badge/vLLM-serving%20%26%20weight%20sync-30A2FF)](docs/GUIDE.md#export-serving-and-rl-weight-sync)
 [![Benchmarked on](https://img.shields.io/badge/benchmarked%20on-NVIDIA%20H100-76B900?logo=nvidia&logoColor=white)](docs/BENCHMARKS.md)
 
-[Installation](#installation) · [Quick start](#quick-start) · [Models](#supported-models) · [Performance](#performance) · [Docs](#documentation) · [Changelog](CHANGELOG.md)
+[Installation](#installation) · [Quick start](#quick-start) · [Performance](#performance) · [Models](#supported-models) · [Docs](#documentation) · [Changelog](CHANGELOG.md)
 
 <br>
 
@@ -33,25 +33,40 @@
 
 </td></tr></table>
 
+<br>
+
+<table>
+<tr>
+<td align="center" width="25%"><h2>7.4×</h2><sub>faster MoE full fine-tuning<br>grouped GEMM vs. the model's own<br>expert loop · Sarvam-30B</sub></td>
+<td align="center" width="25%"><h2>64k</h2><sub>tokens per GPU<br>full fine-tuning, Llama-3.1-8B<br>42.2 GiB on an 80 GB H100</sub></td>
+<td align="center" width="25%"><h2>166,838</h2><sub>tokens / s on one node<br>OLMoE-1B-7B LoRA<br>8× H100, real tokens only</sub></td>
+<td align="center" width="25%"><h2>0</h2><sub>model-specific code paths<br>8 architectures, dense and MoE,<br>one structural code path</sub></td>
+</tr>
+</table>
+
+<sub>Every number above is the median of a logged run on 8× NVIDIA H100 80GB — see <a href="docs/BENCHMARKS.md">docs/BENCHMARKS.md</a> for ranges, methodology and the exact configs.</sub>
+
 </div>
 
 ---
 
 ## Overview
 
-Bhaskera is a training framework for supervised fine-tuning and continual pre-training of causal language models on one GPU, one node or many nodes. It builds on PyTorch FSDP2 / DDP, Hugging Face `transformers` 5 and PEFT, Ray, FlashAttention and vLLM — no DeepSpeed or Megatron dependency.
+Bhaskera trains causal language models — supervised fine-tuning, LoRA / QLoRA and continual pre-training — on one GPU, one node or many nodes. It is built on PyTorch FSDP2 / DDP, Hugging Face `transformers` 5 and PEFT, Ray, FlashAttention and vLLM, with no DeepSpeed or Megatron dependency.
 
-Bhaskera reads a loaded model's **structure** — decoder layers, expert containers, routers, attention entry points — and turns on fast paths only after **verifying them numerically** against the model's own forward pass. No code path checks a model name, so Llama, Qwen, Gemma, OLMoE and remote-code MoE models such as Param2 and Sarvam all run through the same code, and new architectures usually need no changes.
+Bhaskera reads a loaded model's **structure** — decoder layers, expert containers, routers, attention entry points — and turns on a fast path only after **verifying it numerically** against the model's own forward pass. No code path checks a model name: Llama, Qwen, Gemma, OLMoE and remote-code MoE models such as Param2 and Sarvam all run through the same code, and a new architecture usually needs no changes.
+
+<p align="center"><img src="docs/assets/hero.svg" alt="Data → Train → Export → Serve, with trained weights flowing back into a running vLLM engine" width="100%"></p>
 
 ## What's new in 3.0
 
-- **Grouped-GEMM MoE experts** for models whose experts run as Python loops — 4.0–4.5× faster training on the remote-code MoE models we measured, verified block by block.
-- **Padding-free long-context packing** with FlashAttention varlen and a startup proof of document isolation — full fine-tuning of 8B models at 64k tokens per GPU.
-- **transformers 5** support, including remote code written for transformers 4.
+- **Grouped-GEMM MoE experts** for models whose experts run as a Python loop: **2.3–7.4× faster** training on the remote-code MoE models we measured, from 2k to 64k tokens of context (LoRA, full fine-tuning and continual pre-training), each block verified before it is replaced.
+- **Padding-free long-context packing** with FlashAttention varlen and a startup proof of document isolation: full fine-tuning of an 8B model at 64k tokens per GPU.
+- **transformers 5**, including remote code written for transformers 4.
 - **vLLM-first inference** with an HF fallback, and **weight sync into a running vLLM engine** — the groundwork for RL fine-tuning.
-- **A one-command installer** for workstations, cloud VMs, Ray clusters and SLURM.
+- **Checkpoint export** to Hugging Face format (merged model, LoRA adapter, or both) and a one-command installer for workstations, cloud VMs, Ray clusters and SLURM.
 
-See the [changelog](CHANGELOG.md) for everything, including breaking changes.
+Everything, including breaking changes and the bugs fixed on the way, is in the [changelog](CHANGELOG.md).
 
 ## Key features
 
@@ -59,32 +74,127 @@ See the [changelog](CHANGELOG.md) for everything, including breaking changes.
 <tr>
 <td width="50%" valign="top">
 
-**⚡ Fast MoE, verified, not assumed**<br>
-Per-expert loops are replaced by grouped GEMM (`torch._grouped_mm`) block by block, only after the inferred routing plan — top-k, scaling, shared experts — reproduces the block's own output. Stacked-expert models use transformers 5's kernels. fp32 routers stay fp32 under FSDP2.
+### ⚡ Fast MoE — verified, not assumed
+Per-expert loops are replaced block by block with grouped GEMM (`torch._grouped_mm`), only after the inferred routing plan — top-k, scaling, shared experts — reproduces the block's own output. Stacked-expert models use transformers 5's own grouped kernels. Routers the checkpoint keeps in fp32 stay fp32 under FSDP2, so training routes like the inference engine.
 
 </td>
 <td width="50%" valign="top">
 
-**📏 Long context without padding**<br>
-Packed conversations train as FlashAttention varlen rows with per-document `cu_seqlens`. At startup Bhaskera checks that the gradient from one packed document to another is **exactly zero**. A fused linear + cross-entropy head never materialises `[tokens × vocab]` logits.
+### 📏 Long context without padding
+Packed conversations train as FlashAttention varlen rows with per-document `cu_seqlens`; at startup Bhaskera checks that the gradient from one packed document to another is **exactly zero**. A fused linear + cross-entropy head never materialises `[tokens × vocab]` logits — without it, every 32k dense run we measured runs out of memory.
 
 </td>
 </tr>
 <tr>
 <td valign="top">
 
-**🔁 Training and serving share the same tensors**<br>
-`bhaskera.serving` streams the live model (FSDP2, DDP, LoRA) as the original checkpoint's tensors — LoRA merged, experts un-fused, names and dtypes restored — to a servable directory for `vllm serve`, or straight into a running vLLM engine.
+### 🔁 Training and serving share the same tensors
+`bhaskera.serving` streams the live model — FSDP2, DDP or LoRA — as the original checkpoint's tensors: LoRA merged, experts un-fused, names and dtypes restored. Write a directory for `vllm serve`, or push straight into a running vLLM engine.
 
 </td>
 <td valign="top">
 
-**🧩 One structural pass drives everything**<br>
-`introspect.py` decides FSDP units, activation checkpointing, LoRA targets, router freezing and the MoE auxiliary loss from the model's structure. Remote code written for transformers 4 loads on 5 through generic compatibility tables.
+### 🧩 One structural pass drives everything
+`introspect.py` decides FSDP units, activation checkpointing, LoRA targets, router freezing and the MoE auxiliary loss from the model's structure. Optional kernels are chosen the same way: Liger Kernel is applied only where it measurably helps (`use_liger_kernel: auto`).
 
 </td>
 </tr>
 </table>
+
+## Performance
+
+> **Hardware:** NVIDIA **H100 80GB HBM3 (SXM5, Hopper)**, 8 GPUs per node connected by NVLink, BF16. These numbers describe the H100 family only; other GPUs will differ.
+
+**tok/s** counts real tokens (no padding) summed over all GPUs; memory is the peak allocated per GPU. Medians after 5 warm-up steps; ranges, methodology and the exact configs are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+### MoE: per-expert loop vs. grouped GEMM
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/chart-moe-dark.svg">
+  <img alt="Bar chart: per-expert loop vs. grouped GEMM throughput for Qwen3-30B-A3B, Sarvam-30B and Param2-17B" src="docs/assets/chart-moe-light.svg" width="100%">
+</picture>
+
+Same model, data and settings; only the expert implementation differs. Where a pair saw the same batches in the same order (most pairs; e.g. Param2 full fine-tuning at 2k and 32k, both CPT runs, Sarvam at 32k), the loss matches step by step to BF16 rounding, so the speed-up does not change what is trained. The gain is largest at short context; at 32k–64k attention takes a growing share of each step, and the grouped path also lowers peak memory.
+
+| Model | Setup | Context | Model's own expert loop | Grouped GEMM | Speed-up | Peak memory |
+|---|---|---:|---:|---:|---:|---:|
+| Sarvam-30B | full fine-tuning | 2,048 (packed) | 5,128 tok/s | 37,916 tok/s | **7.4×** | 51.6 GiB |
+| Sarvam-30B | continual pre-training | 2,048 | 5,601 tok/s | 40,290 tok/s | **7.2×** | 51.6 GiB |
+| Sarvam-30B | LoRA r=16 | 32,768 (packed) | 12,592 tok/s | 56,628 tok/s | **4.5×** | 36.7 → 30.0 GiB |
+| Sarvam-30B | full fine-tuning | 32,768 (packed) | 11,192 tok/s | 51,881 tok/s | **4.6×** | 64.5 → 56.8 GiB |
+| Sarvam-30B | LoRA r=16 | 65,536 (packed) | 13,387 tok/s | 41,597 tok/s | **3.1×** | 56.8 → 46.3 GiB |
+| Param2-17B-A2.4B | full fine-tuning | 2,048 (packed) | 15,321 tok/s | 66,351 tok/s | **4.3×** | 25.9 GiB |
+| Param2-17B-A2.4B | full fine-tuning | 32,768 (packed) | 34,283 tok/s | 78,455 tok/s | **2.3×** | 33.4 → 31.6 GiB |
+| Param2-17B-A2.4B | continual pre-training | 2,048 | 18,027 tok/s | 74,701 tok/s | **4.1×** | 25.9 GiB |
+| Param2-17B-A2.4B | LoRA r=16 | 2,048 | 13,361 tok/s | 53,842 tok/s | **4.0×** | 10.5 → 10.2 GiB |
+| Qwen3-30B-A3B | full fine-tuning | 2,048 (packed) | 2,777 tok/s | 37,475 tok/s | **13.5×** ¹ | 38.3 → 37.0 GiB |
+
+<sub>¹ Qwen3-30B-A3B's experts are stacked tensors in transformers 5, so its grouped path is transformers' own `grouped_mm` kernel (the default); the baseline is transformers' eager per-expert loop. Param2 and Sarvam ship per-expert modules, which Bhaskera fuses.</sub>
+
+### Training throughput at 2,048 tokens
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/chart-short-dark.svg">
+  <img alt="Bar chart: training throughput at 2,048 tokens per model" src="docs/assets/chart-short-light.svg" width="100%">
+</picture>
+
+UltraChat 200k, conversations packed into 2,048-token rows, FSDP2 (OLMoE LoRA: DDP), 1 node × 8 H100.
+
+| Model | Fine-tuning | tok/s | tok/s per GPU | Peak memory / GPU |
+|---|---|---:|---:|---:|
+| OLMoE-1B-7B (MoE) | LoRA, DDP | 166,838 | 20,855 | 15.6 GiB |
+| OLMoE-1B-7B (MoE) | full | 128,265 | 16,033 | 12.4 GiB |
+| Qwen1.5-MoE-A2.7B | LoRA | 88,466 | 11,058 | 9.6 GiB |
+| Param2-17B-A2.4B (MoE) | LoRA | 81,851 | 10,231 | 10.2 GiB |
+| Param2-17B-A2.4B (MoE) | full | 66,351 | 8,294 | 25.9 GiB |
+| Sarvam-30B (MoE) | LoRA | 56,199 | 7,025 | 20.5 GiB |
+| Llama-3.1-8B-Instruct | full | 52,974 | 6,622 | 14.4 GiB |
+| Qwen3-8B | full | 47,103 | 5,888 | 15.1 GiB |
+| Sarvam-30B (MoE) | full | 37,916 | 4,740 | 51.6 GiB |
+| Qwen3-30B-A3B (MoE) | full | 37,475 | 4,684 | 37.0 GiB |
+| Gemma-2-9B-it | full | 35,514 | 4,439 | 42.5 GiB |
+
+### Long-context training
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/chart-long-dark.svg">
+  <img alt="Bar chart: long-context training throughput per model, with context length and peak memory" src="docs/assets/chart-long-light.svg" width="100%">
+</picture>
+
+LongAlign-10k, packed, FSDP2, 1 node × 8 H100.
+
+| Model | Fine-tuning | Context length | tok/s | tok/s per GPU | Peak memory / GPU |
+|---|---|---:|---:|---:|---:|
+| Llama-3.1-8B-Instruct | full | 65,536 | 28,062 | 3,508 | 42.2 GiB |
+| Llama-3.1-8B-Instruct | full | 32,768 | 37,260 | 4,657 | 26.3 GiB |
+| Qwen3-8B | full | 32,768 | 33,818 | 4,227 | 27.9 GiB |
+| Gemma-2-9B-it | full | 8,192 (model max) | 30,325 | 3,791 | 42.5 GiB |
+| Param2-17B-A2.4B (MoE) | full | 32,768 (model max) | 78,455 | 9,807 | 31.6 GiB |
+| Sarvam-30B (MoE) | LoRA | 32,768 | 56,628 | 7,078 | 30.0 GiB |
+| Sarvam-30B (MoE) | full | 32,768 | 51,881 | 6,485 | 56.8 GiB |
+| Sarvam-30B (MoE) | LoRA | 65,536 | 41,597 | 5,200 | 46.3 GiB |
+
+### Multi-node
+
+LongAlign-10k, 32k packed, Llama-3.1-8B-Instruct full fine-tuning, FSDP2, NCCL over AWS EFA (RDMA).
+
+| Setup | GPUs | tok/s | tok/s per GPU | Peak memory / GPU |
+|---|---:|---:|---:|---:|
+| 1 node | 8 × H100 | 37,260 | 4,657 | 26.3 GiB |
+| 2 nodes | 12 × H100 (8 + 4) | 52,289 | 4,357 | 24.4 GiB |
+
+94% of the single-node per-GPU throughput across two nodes, measured on a shared cluster (the second node's other four GPUs were running unrelated jobs).
+
+### Liger Kernel
+
+`model.use_liger_kernel: auto` (the default) applies [Liger Kernel](https://github.com/linkedin/Liger-Kernel) only where Bhaskera's fused linear-CE head cannot be used. Measured on the same settings as above:
+
+| Model | Without Liger | With Liger | Peak memory | `auto` picks |
+|---|---:|---:|---:|---|
+| Gemma-2-9B-it (soft-capped logits) | 35,556 tok/s | 43,845 tok/s (+23%) | 42.5 → 15.2 GiB | Liger |
+| Llama-3.1-8B-Instruct | 53,613 tok/s | 45,207 tok/s (−16%) | 14.4 → 13.6 GiB | fused CE |
+| Qwen3-8B | 47,644 tok/s | 44,811 tok/s (−6%) | 15.1 → 14.4 GiB | fused CE |
+| Qwen3-30B-A3B (MoE) | 37,475 tok/s | 31,665 tok/s (−16%) | 37.0 → 36.8 GiB | fused CE |
 
 ## Installation
 
@@ -107,11 +217,11 @@ pip install -e ".[mlflow,dev]"
 pip install flash-attn --no-build-isolation    # optional
 ```
 
-Check the install with `pytest src/bhaskera/tests src/bhaskera/inference/tests -q` (CPU, ~10 s). FlashAttention builds, CUDA-toolkit matching, multi-machine and SLURM setups: [installation guide](docs/GUIDE.md#installation).
+Check the install with `pytest src/bhaskera/tests src/bhaskera/inference/tests -q` (CPU, about 30 s). FlashAttention builds, CUDA-toolkit matching, multi-machine and SLURM setups: [installation guide](docs/GUIDE.md#installation).
 
 ## Quick start
 
-Every run is one YAML file. Tokenise once, then train.
+Every run is one YAML file. Tokenise once, then train. Minimal, tested configs for each task are in [`configs/examples/`](configs/examples/); [`configs/reference.yaml`](configs/reference.yaml) lists every key with its default.
 
 ### Supervised fine-tuning
 
@@ -144,6 +254,8 @@ bhaskera-tokenize --config sft.yaml --split train      # prints the tokenized_pa
 bhaskera-train    --config sft.yaml --num-workers 8    # one worker per GPU; Ray starts automatically
 ```
 
+Interrupted runs resume from the newest complete checkpoint in `save_dir` — weights, optimizer state and data position — when started again with the same config.
+
 ### Long-context SFT
 
 ```yaml
@@ -155,9 +267,23 @@ data:
   pack_sequences: true
 ```
 
-<p align="center"><img src="docs/assets/packing.svg" alt="Padded batches waste compute on padding; Bhaskera packs whole conversations into rows and keeps them isolated" width="92%"></p>
+<p align="center"><img src="docs/assets/packing.svg" alt="Padded batches waste compute on padding; Bhaskera packs whole conversations into rows and keeps them isolated" width="100%"></p>
 
 The log confirms `Packing: padding-free varlen flash-attention verified (mode=…)`. If a model cannot isolate packed documents, the run stops instead of silently training across them.
+
+### LoRA — set rank, alpha, targets
+
+```yaml
+lora:
+  enabled: true
+  r: 32                           # rank
+  alpha: 64                       # update scaled by alpha / r
+  dropout: 0.05
+  target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]   # or ["auto"]
+  modules_to_save: []             # e.g. [embed_tokens, lm_head] when adding tokens
+```
+
+Every LoRA and optimizer hyperparameter, annotated: [`configs/examples/lora_hyperparameters.yaml`](configs/examples/lora_hyperparameters.yaml).
 
 ### LoRA on a Mixture-of-Experts model
 
@@ -167,8 +293,6 @@ model:
   trust_remote_code: true
 lora:
   enabled: true
-  r: 16
-  alpha: 32
   target_modules: ["auto"]        # attention + dense / shared MLPs; experts only with include_experts: true
   freeze_router: true
 moe:
@@ -176,9 +300,7 @@ moe:
   aux_loss_weight: 0.01
 ```
 
-<p align="center"><img src="docs/assets/moe-dispatch.svg" alt="Tokens are sorted by their expert once and run as one grouped GEMM instead of a loop over experts" width="92%"></p>
-
-Models whose experts are separate modules run in a Python loop over experts; Bhaskera sorts the tokens by expert once and runs one grouped GEMM per projection — after checking that the result matches the block's own output.
+<p align="center"><img src="docs/assets/moe-dispatch.svg" alt="Tokens are sorted by their expert once and run as one grouped GEMM instead of a loop over experts" width="100%"></p>
 
 ### Convert checkpoints to Hugging Face format and serve
 
@@ -218,105 +340,35 @@ More in the [user guide](docs/GUIDE.md): continual pre-training, QLoRA, optimize
 
 ## Supported models
 
-Any causal LM that loads with `AutoModelForCausalLM` — from the Hub or a local path, including `trust_remote_code` models — is handled structurally. These were validated end to end in this release (training, packed-document isolation, export, vLLM serving):
+Any causal LM that loads with `AutoModelForCausalLM` — from the Hub or a local path, including `trust_remote_code` models — is handled structurally. Validated in this release:
 
-| Model | Type | Total parameters | Experts | MoE path |
-|---|---|---:|---|---|
-| [Llama-3.1-8B-Instruct](https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct) | dense | 8.0 B | — | — |
-| [Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B) | dense | 8.2 B | — | — |
-| [Gemma-2-9B-it](https://huggingface.co/google/gemma-2-9b-it) | dense, sliding-window attention | 9.2 B | — | — |
-| [OLMoE-1B-7B](https://huggingface.co/allenai/OLMoE-1B-7B-0924) | MoE | 6.9 B | 64, top-8 | transformers 5 grouped experts |
-| [Qwen1.5-MoE-A2.7B](https://huggingface.co/Qwen/Qwen1.5-MoE-A2.7B) | MoE + shared expert | 14.3 B | 60, top-4 | transformers 5 grouped experts |
-| [Param2-17B-A2.4B](https://huggingface.co/bharatgenai/Param2-17B-A2.4B-Thinking) | MoE, remote code | 17.2 B | 64, top-6, 2 shared | Bhaskera grouped GEMM |
-| [Sarvam-30B](https://huggingface.co/sarvamai/sarvam-30b) | MoE, remote code, fp32 router | 32.2 B | 128, top-6, 1 shared | Bhaskera grouped GEMM |
+| Model | Type | Total parameters | Experts | MoE path | Validated |
+|---|---|---:|---|---|---|
+| [Llama-3.1-8B-Instruct](https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct) | dense | 8.0 B | — | — | train · resume · export · serve |
+| [Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B) | dense | 8.2 B | — | — | train · resume · export · serve |
+| [Gemma-2-9B-it](https://huggingface.co/google/gemma-2-9b-it) | dense, sliding-window attention | 9.2 B | — | — | train · resume · export · serve |
+| [OLMoE-1B-7B](https://huggingface.co/allenai/OLMoE-1B-7B-0924) | MoE | 6.9 B | 64, top-8 | transformers 5 grouped experts | train · resume · export · serve |
+| [Qwen1.5-MoE-A2.7B](https://huggingface.co/Qwen/Qwen1.5-MoE-A2.7B) | MoE + shared expert | 14.3 B | 60, top-4 | transformers 5 grouped experts | train · resume · export · serve |
+| [Qwen3-30B-A3B](https://huggingface.co/Qwen/Qwen3-30B-A3B) | MoE | 30.5 B | 128, top-8 | transformers 5 grouped experts | train |
+| [Param2-17B-A2.4B](https://huggingface.co/bharatgenai/Param2-17B-A2.4B-Thinking) | MoE, remote code | 17.2 B | 64, top-6, 2 shared | Bhaskera grouped GEMM | train · resume · export · serve |
+| [Sarvam-30B](https://huggingface.co/sarvamai/sarvam-30b) | MoE, remote code, fp32 router | 32.2 B | 128, top-6, 1 shared | Bhaskera grouped GEMM | train · resume · export · serve |
 
 <details>
 <summary><b>Feature matrix</b> — ✅ validated on GPUs in this release · ☑️ supported, not re-validated in this release · 🧪 experimental · 🔜 planned</summary>
 
 | Area | |
 |---|---|
-| **Training modes** | ✅ Full fine-tuning · ✅ LoRA (MoE-aware targets, frozen routers) · ✅ SFT with assistant-only labels from the chat template · ✅ Packed long-context SFT · ✅ QLoRA (NF4, DDP) · ☑️ Continual pre-training |
+| **Training modes** | ✅ Full fine-tuning · ✅ LoRA (MoE-aware targets, frozen routers) · ✅ SFT with assistant-only labels from the chat template · ✅ Packed long-context SFT · ✅ Continual pre-training · ✅ QLoRA (NF4, DDP) |
 | **Parallelism** | ✅ FSDP2 `FULL_SHARD` · ☑️ FSDP2 `SHARD_GRAD_OP` · ✅ DDP · ✅ single node (Ray Train, one worker per GPU) · ✅ multi-node Ray cluster · ☑️ SLURM (`scripts/submit.sh`) · 🔜 hybrid sharding (HSDP) · 🔜 context parallelism (Ulysses) |
-| **Kernels** | ✅ FlashAttention 2 varlen, document-isolated · ✅ grouped-GEMM MoE · ✅ fused linear + cross-entropy · ☑️ Liger Kernel · ✅ SDPA / eager fallbacks |
+| **Kernels** | ✅ FlashAttention 2 varlen, document-isolated · ✅ grouped-GEMM MoE · ✅ fused linear + cross-entropy · ✅ Liger Kernel (`auto`) · ✅ SDPA / eager fallbacks |
 | **Optimizers** | ✅ fused AdamW · ✅ any `torch.optim` class · ✅ Muon, AdEMAMix, Adan, Lion · 🧪 GaLore |
 | **Data** | ✅ Parquet tokenisation cache (Ray Data) · ✅ ChatML / Alpaca / ShareGPT + custom formats · ✅ UltraChat, local JSONL / JSON / Parquet · ☑️ OpenAssistant, RedPajama sample |
-| **Checkpoints** | ✅ sharded DCP with an atomic completion marker · ☑️ resume with the exact data position · ✅ export to a servable HF directory |
+| **Checkpoints** | ✅ sharded DCP with an atomic completion marker · ✅ resume with the exact data position · ✅ export to Hugging Face format (merged, adapter, or both) |
 | **Serving & RL** | ✅ `vllm serve` on exports · ✅ weight sync into a running vLLM engine · ✅ `bhaskera-infer` (vLLM, HF fallback) · 🔜 RL trainer |
-| **Evaluation** | ☑️ validation loss / perplexity / token accuracy · ☑️ HellaSwag, ARC-Easy, ARC-Challenge |
+| **Evaluation** | ✅ validation loss / perplexity / token accuracy · ✅ ARC-Easy · ☑️ HellaSwag, ARC-Challenge |
 | **Observability** | ✅ loss, grad-norm, real-token tok/s, padding, peak memory · ✅ Ray Train metrics · ✅ MLflow · ☑️ W&B, Ray Dashboard / Prometheus, NVML telemetry |
 
 </details>
-
-## Performance
-
-> **Hardware:** NVIDIA **H100 80GB HBM3 (SXM5, Hopper)**, 8 GPUs per node connected by NVLink, BF16. These numbers describe the H100 family only; other GPUs will differ.
-
-**tok/s** counts real tokens (no padding) summed over all GPUs; memory is the peak allocated per GPU. Medians after 5 warm-up steps — ranges, methodology and the exact configs are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
-
-**Long-context SFT** · LongAlign-10k, packed, FSDP2, 1 node × 8 H100
-
-| Model | Fine-tuning | Context length | tok/s | tok/s per GPU | Peak memory / GPU |
-|---|---|---:|---:|---:|---:|
-| Llama-3.1-8B-Instruct | full | 65,536 | 28,062 | 3,508 | 42.2 GiB |
-| Llama-3.1-8B-Instruct | full | 32,768 | 37,260 | 4,657 | 26.3 GiB |
-| Qwen3-8B | full | 32,768 | 33,818 | 4,227 | 27.9 GiB |
-| Gemma-2-9B-it | full | 8,192 (model max) | 30,325 | 3,791 | 42.5 GiB |
-| Sarvam-30B (MoE) | LoRA | 32,768 | 56,628 | 7,078 | 30.0 GiB |
-
-**Short-context SFT** · UltraChat 200k, packed, context 2,048, FSDP2 (OLMoE LoRA: DDP), 1 node × 8 H100
-
-| Model | Fine-tuning | tok/s | tok/s per GPU | Peak memory / GPU |
-|---|---|---:|---:|---:|
-| OLMoE-1B-7B (MoE) | full | 128,265 | 16,033 | 12.4 GiB |
-| OLMoE-1B-7B (MoE) | LoRA, DDP | 166,838 | 20,855 | 15.6 GiB |
-| Qwen1.5-MoE-A2.7B | LoRA | 88,466 | 11,058 | 9.6 GiB |
-| Param2-17B-A2.4B (MoE) | LoRA | 81,851 | 10,231 | 10.2 GiB |
-| Sarvam-30B (MoE) | LoRA | 56,199 | 7,025 | 20.5 GiB |
-| Llama-3.1-8B-Instruct | full | 52,974 | 6,622 | 14.4 GiB |
-| Qwen3-8B | full | 47,103 | 5,888 | 15.1 GiB |
-| Gemma-2-9B-it | full | 35,514 | 4,439 | 42.5 GiB |
-
-**MoE fast path** · same model, data and settings; only the expert implementation differs (1 node × 8 H100)
-
-| Model | Context length | Model's own expert loop | Bhaskera grouped GEMM | Speed-up |
-|---|---:|---:|---:|---:|
-| Param2-17B-A2.4B, LoRA | 2,048 (unpacked) | 13,361 tok/s | 53,842 tok/s | **4.0×** |
-| Sarvam-30B, LoRA | 32,768 (packed) | 12,592 tok/s | 56,628 tok/s | **4.5×** |
-
-**Multi-node** · LongAlign-10k, 32k packed, Llama-3.1-8B-Instruct full fine-tuning, FSDP2, NCCL over AWS EFA (RDMA)
-
-| Setup | GPUs | tok/s | tok/s per GPU | Peak memory / GPU |
-|---|---:|---:|---:|---:|
-| 1 node | 8 × H100 | 37,260 | 4,657 | 26.3 GiB |
-| 2 nodes | 12 × H100 (8 + 4) | 52,289 | 4,357 | 24.4 GiB |
-
-94% of the single-node per-GPU throughput across two nodes. Measured on a shared cluster: the second node's other four GPUs were running unrelated jobs during the run.
-
-## How it works
-
-<p align="center"><img src="docs/assets/hero.svg" alt="Data → Train → Export → Serve, with trained weights flowing back into vLLM" width="100%"></p>
-
-```mermaid
-flowchart LR
-    subgraph Data
-        A[HF Hub / JSONL / Parquet] --> B[bhaskera-tokenize<br/>chat template · packing]
-        B --> C[(Parquet cache)]
-    end
-    subgraph Train["bhaskera-train · Ray Train, one worker per GPU"]
-        D[load model<br/>transformers 5] --> E[introspect<br/>layers · experts · routers]
-        E --> F[verified fast paths<br/>grouped-GEMM MoE · fused CE]
-        F --> G[LoRA / QLoRA]
-        G --> H[FSDP2 / DDP<br/>activation checkpointing]
-        H --> I[training loop<br/>varlen packing · aux loss]
-    end
-    C --> I
-    I --> J[(DCP checkpoints)]
-    I --> K[bhaskera.serving<br/>original HF tensors]
-    J --> L[bhaskera-export]
-    L --> M[vllm serve]
-    K -->|weight sync| N[running vLLM engine]
-    L --> O[bhaskera-infer<br/>vLLM · HF fallback]
-```
 
 ## Documentation
 

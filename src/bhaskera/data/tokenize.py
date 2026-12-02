@@ -63,6 +63,7 @@ def _write_metadata(
     is_cpt: bool = False,
     pack_sequences: bool = False,
     train_on_inputs: bool = False,
+    source: Optional[list] = None,
 ) -> None:
     if dist.is_available() and dist.is_initialized() and dist.get_rank() != 0:
         return
@@ -74,13 +75,14 @@ def _write_metadata(
         "num_rows":         num_rows,
         # Updated schema for block-diagonal masking and RoPE alignment
         "schema":           ["input_ids", "attention_mask", "labels", "position_ids", "seq_idx"],
-        "created_at":       datetime.datetime.utcnow().isoformat() + "Z",
+        "created_at":       datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "bhaskera_version": _BHASKERA_VERSION,
         "format_name":      format_name,
         "format_options":   format_options or {},
         "is_cpt":           is_cpt,
         "pack_sequences":   pack_sequences,
         "train_on_inputs":  train_on_inputs,
+        "source":           source,
     }
     meta_path = os.path.join(cache_path, "metadata.json")
     with open(meta_path, "w") as f:
@@ -140,11 +142,38 @@ def _compute_num_partitions(cfg, world_size: int) -> int:
     return ((base + world_size - 1) // world_size) * world_size
 
 
+def source_fingerprint(files) -> Optional[list]:
+    """
+    ``[[file name, size in bytes], ...]`` for local raw files, or None.
+
+    The cache directory name does not include where the raw data came from
+    (so the same config gives the same name on every machine). The record in
+    ``metadata.json`` is what stops two *different* local corpora tokenized
+    with otherwise identical settings from sharing one cache.
+    """
+    out = []
+    for f in files or ():
+        try:
+            out.append([os.path.basename(f), os.path.getsize(f)])
+        except OSError:
+            return None
+    return sorted(out) or None
+
+
+def _cached_source(cache_path: str):
+    try:
+        with open(os.path.join(cache_path, "metadata.json")) as f:
+            return json.load(f).get("source", "absent")
+    except (OSError, json.JSONDecodeError):
+        return "absent"
+
+
 def persist_tokenized(
     ds: ray.data.Dataset,
     cfg,
     text_col: str,
     dataset_name: str,
+    source: Optional[list] = None,
 ) -> str:
     if not cfg.data.cache_dir:
         raise ValueError("cfg.data.cache_dir must be set to use persist_tokenized().")
@@ -165,8 +194,25 @@ def persist_tokenized(
     )
     cache_path = os.path.join(cfg.data.cache_dir, f"{dataset_name}_{version}")
 
-    if (_verify_cache(cache_path, model_name, seq_len, dataset_name, format_name, is_cpt, pack_sequences, train_on_inputs)
-            and not cfg.data.overwrite_cache):
+    def _valid(path):
+        return _verify_cache(path, model_name, seq_len, dataset_name, format_name,
+                             is_cpt, pack_sequences, train_on_inputs)
+
+    if source and _valid(cache_path):
+        cached = _cached_source(cache_path)
+        if cached == "absent" or cached is None:
+            logger.warning(
+                f"{cache_path} predates source tracking, so Bhaskera cannot tell whether it was "
+                "built from the same files; reusing it. Set data.overwrite_cache: true if the "
+                "raw data changed.")
+        elif cached != source:
+            # Same settings, different files: keep both caches.
+            fp = hashlib.sha256(json.dumps(source).encode()).hexdigest()[:8]
+            alt = f"{cache_path}-src{fp}"
+            logger.warning(f"{cache_path} was built from different raw files; using {alt}")
+            cache_path = alt
+
+    if _valid(cache_path) and not cfg.data.overwrite_cache:
         logger.info(f"Tokenizer cache hit -> {cache_path}")
         return cache_path
 
@@ -190,7 +236,7 @@ def persist_tokenized(
 
     _write_metadata(
         cache_path, model_name, seq_len, dataset_name, num_rows,
-        format_name, format_options, is_cpt, pack_sequences, train_on_inputs
+        format_name, format_options, is_cpt, pack_sequences, train_on_inputs, source
     )
 
     logger.info(f"Tokenization complete -> {cache_path}")

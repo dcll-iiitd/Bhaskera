@@ -41,7 +41,9 @@ Uses the composable `torch.distributed._composable.fsdp.fully_shard` API (requir
 2. **Per-decoder-layer** — every module of `decoder_cls` gets its own shard group.
 3. **Root** — the model itself is `fully_shard`-ed last.
 
-Between passes 1 and 2, **fp32 router units**: a router whose checkpoint parameters are all fp32 while `param_dtype` is lower (sigmoid routers with a correction bias, kept fp32 by the model class) gets its own unit with `MixedPrecisionPolicy(param_dtype=fp32, reduce_dtype=fp32, output_dtype=None, cast_forward_inputs=False)` and is marked `_bhaskera_fp32_unit`, so routing in training uses the same fp32 weights vLLM uses instead of a bf16-rounded copy.
+Before pass 1, **fp32 units**: a small module whose checkpoint parameters are all fp32 while the model is stored and computed in lower precision (found by dtype — `high_precision_modules`; typically a sigmoid router with a correction bias kept fp32 by `_keep_in_fp32_modules`) gets its own unit with `MixedPrecisionPolicy(param_dtype=fp32, reduce_dtype=fp32, output_dtype=None, cast_forward_inputs=False)` and is marked `_bhaskera_fp32_unit`, so routing in training uses the same fp32 weights vLLM uses instead of a bf16-rounded copy.
+
+After the root unit, **unused-parameter reduce-scatter**: while per-expert loops remain (`profile.expert_modules` non-empty) the root calls `set_reduce_scatter_unused_params(True)`. Each rank only has gradients for the experts its tokens reached; FSDP2 otherwise skips parameters without a gradient, so ranks would issue reduce-scatters of different sizes — misaligned collectives that hang or corrupt later all-gathers. This is the FSDP2 counterpart of DDP's forced `find_unused_parameters`.
 
 `fsdp.sharding_strategy`: `FULL_SHARD` (default, reshard after forward) or `SHARD_GRAD_OP` (ZeRO-2 style, `reshard_after_forward=False`). Sharding is 1-D over all ranks; hybrid (`HYBRID_SHARD`, shard within a node / replicate across nodes) is not implemented yet and falls back to `FULL_SHARD` with a warning.
 
@@ -124,7 +126,7 @@ Scans `save_dir` for `step_<N>/` directories with a `.complete` sentinel (partia
 
 ### `save_and_prune`
 
-Compatibility wrapper used by the training loop. Calls `save_checkpoint`, then maintains a `best_ckpts` list sorted by `avg_loss` and trimmed to `keep_last_n`.
+Compatibility wrapper. The training loop uses `trainer/checkpointing.save_and_prune`, which calls `save_checkpoint` with `keep_last_n` (the newest N complete checkpoints are kept) and `trainer/checkpointing.maybe_resume`, which delegates to `maybe_resume` here.
 
 ## Strategy selection summary
 

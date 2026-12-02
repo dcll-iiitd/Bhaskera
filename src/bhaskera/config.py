@@ -33,7 +33,9 @@ class ModelConfig:
     dtype: str = "bfloat16"
     attn_impl: Optional[str] = None
     trust_remote_code: bool = False
-    use_liger_kernel: bool = True
+    # auto: Liger only where Bhaskera's fused linear-CE head cannot be used
+    # (and a GPU is present); true / false force it on / off.
+    use_liger_kernel: Union[bool, str] = "auto"
     quantization: str = "none"
     # Compute CE from hidden states chunk-wise instead of materialising
     # [B, T, vocab] logits (models/fused_ce.py). Auto-skips heads whose
@@ -56,7 +58,9 @@ class LoraConfig:
 class MoEConfig:
     aux_loss_weight: float = 0.01
     router_z_loss_weight: float = 0.001
-    freeze_router: bool = True
+    # Full fine-tuning: freeze the router modules introspection found.
+    # LoRA runs use lora.freeze_router instead (default on).
+    freeze_router: bool = False
     log_expert_utilization: bool = True
     log_every_n_steps: int = 10
     # Expert execution (models/moe_fused.py):
@@ -325,7 +329,7 @@ def _dict_to_config(raw: dict) -> Config:
             dtype=model_raw.get("dtype", "bfloat16"),
             attn_impl=model_raw.get("attn_impl"),
             trust_remote_code=model_raw.get("trust_remote_code", False),
-            use_liger_kernel=bool(model_raw.get("use_liger_kernel", True)),
+            use_liger_kernel=_liger_mode(model_raw.get("use_liger_kernel", "auto")),
             quantization=str(model_raw.get("quantization", "none")),
             fused_linear_ce=bool(model_raw.get("fused_linear_ce", True)),
         ),
@@ -367,7 +371,7 @@ def _dict_to_config(raw: dict) -> Config:
         moe=MoEConfig(
             aux_loss_weight=float(moe_raw.get("aux_loss_weight", 0.01)),
             router_z_loss_weight=float(moe_raw.get("router_z_loss_weight", 0.001)),
-            freeze_router=bool(moe_raw.get("freeze_router", True)),
+            freeze_router=bool(moe_raw.get("freeze_router", False)),
             log_expert_utilization=bool(moe_raw.get("log_expert_utilization", True)),
             log_every_n_steps=int(moe_raw.get("log_every_n_steps", 10)),
             expert_backend=str(moe_raw.get("expert_backend", "auto")),
@@ -515,6 +519,20 @@ def _absolutize_paths(cfg: Config) -> Config:
     if name and not os.path.isabs(name) and os.path.isdir(os.path.expanduser(name)):
         cfg.model.name = os.path.abspath(os.path.expanduser(name))
     return cfg
+
+
+def _liger_mode(v) -> Union[bool, str]:
+    """model.use_liger_kernel: true | false | auto (YAML booleans or strings)."""
+    if isinstance(v, bool):
+        return v
+    s = str(v).strip().lower()
+    if s in ("true", "yes", "on", "1"):
+        return True
+    if s in ("false", "no", "off", "0"):
+        return False
+    if s == "auto":
+        return "auto"
+    raise ValueError(f"model.use_liger_kernel must be true, false or auto (got {v!r})")
 
 
 def load_config(path: str) -> Config:

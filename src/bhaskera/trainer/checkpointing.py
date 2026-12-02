@@ -1,25 +1,27 @@
 """
 bhaskera.trainer.checkpointing
 ==============================
-Periodic-save and resume helpers.
+Periodic-save and resume helpers used by the training loop. The work is done
+by ``bhaskera.distributed.checkpoint`` (atomic DCP writes, ``.complete``
+sentinel); this module only adapts it to the loop's call sites.
 
-
+Retention: ``checkpoint.keep_last_n`` keeps the **newest** N complete
+checkpoints, so a resumed run always continues from the latest step. (An
+earlier version kept the N lowest-loss checkpoints, which could delete the
+newest one and make a resume go back in time.)
 """
 from __future__ import annotations
 
 import logging
 import os
-import re
-import shutil
 from pathlib import Path
 
 import torch.distributed as dist
 
-from bhaskera.distributed import load_checkpoint, save_checkpoint
+from bhaskera.distributed.checkpoint import maybe_resume as _resume_latest_complete
+from bhaskera.distributed.checkpoint import save_checkpoint
 
 logger = logging.getLogger(__name__)
-
-_STEP_RE = re.compile(r"step_(\d+)")
 
 
 def save_and_prune(
@@ -34,13 +36,14 @@ def save_and_prune(
     cursor_meta: dict | None = None,
 ) -> list[tuple[float, str]]:
     """
-    Save a checkpoint directory and prune down to ckpt_cfg.keep_last_n
-    best-by-loss.  All ranks must call this — it runs a collective.
+    Save ``<save_dir>/step_XXXXXXX`` and prune to the newest
+    ``ckpt_cfg.keep_last_n`` complete checkpoints. Collective: every rank
+    must call it. Returns the ``(avg_loss, path)`` list of checkpoints that
+    still exist (kept for callers that log it).
     """
     Path(ckpt_cfg.save_dir).mkdir(parents=True, exist_ok=True)
     ckpt_path = os.path.join(ckpt_cfg.save_dir, f"step_{step:07d}")
 
-    # Synchronise before any collective save.
     if dist.is_available() and dist.is_initialized():
         dist.barrier()
 
@@ -50,49 +53,23 @@ def save_and_prune(
         step=step,
         path=ckpt_path,
         extra={"avg_loss": float(avg_loss)},
+        rank=rank,
+        keep_last_n=ckpt_cfg.keep_last_n,
         cursor_meta=cursor_meta,
     )
 
-    # Only rank 0 manages the "best" list on disk.
+    kept = [(loss, p) for loss, p in best_ckpts + [(float(avg_loss), ckpt_path)]
+            if os.path.isdir(p)]
     if rank == 0:
-        best_ckpts.append((avg_loss, ckpt_path))
-        best_ckpts.sort(key=lambda x: x[0])  # ascending: lower loss is better
-        while len(best_ckpts) > ckpt_cfg.keep_last_n:
-            _, old_path = best_ckpts.pop()
-            _safe_rmtree(old_path)
-        logger.info(
-            f"Checkpoint → {ckpt_path} | "
-            f"kept: {[os.path.basename(p) for _, p in best_ckpts]}"
-        )
-
-    return best_ckpts
+        logger.info(f"Checkpoint → {ckpt_path} | kept: "
+                    f"{sorted(os.path.basename(p) for _, p in kept)}")
+    return kept
 
 
 def maybe_resume(model, optimizer, save_dir: str) -> tuple[int, dict]:
-    """Resume from the highest-step checkpoint directory under `save_dir`.
-    Returns (step, meta_dict). meta_dict contains all meta.json keys
-    including eval_lifecycle/* cursor keys when present."""
-    if not Path(save_dir).exists():
-        return 0, {}
- 
-    candidates = [p for p in Path(save_dir).iterdir() if p.is_dir() and _STEP_RE.search(p.name)]
-    if not candidates:
-        return 0, {}
- 
-    latest = max(candidates, key=_step_of)
-    logger.info(f"Resuming from {latest}")
-    return load_checkpoint(model, optimizer, str(latest))
-
-
-def _step_of(p: Path) -> int:
-    m = _STEP_RE.search(p.name)
-    return int(m.group(1)) if m else -1
-
-
-def _safe_rmtree(path: str) -> None:
-    try:
-        shutil.rmtree(path)
-    except FileNotFoundError:
-        pass
-    except Exception as e:
-        logger.warning(f"Failed to remove old checkpoint {path}: {e}")
+    """
+    Load the newest complete checkpoint (``.complete`` sentinel) under
+    ``save_dir`` into ``model`` / ``optimizer``. Returns ``(step, meta)``,
+    or ``(0, {})`` for a fresh start.
+    """
+    return _resume_latest_complete(model, optimizer, save_dir)

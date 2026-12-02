@@ -94,7 +94,7 @@ def _tokenize_one_split(cfg, dataset_name: str, split: str | None) -> str:
     train and val always end up in different folders.
     """
     from bhaskera.data.registry import call_raw_builder, TEXT_COL
-    from bhaskera.data.tokenize import persist_tokenized
+    from bhaskera.data.tokenize import persist_tokenized, source_fingerprint
 
     if dataset_name not in TEXT_COL:
         raise ValueError(
@@ -109,11 +109,21 @@ def _tokenize_one_split(cfg, dataset_name: str, split: str | None) -> str:
     # Suffix the dataset_name with the split so caches don't collide.
     persist_name = f"{dataset_name}_{split}" if split else dataset_name
 
+    # Local files (data.path / train_path / val_path): record which files
+    # were read, so a different corpus never reuses this cache.
+    source = None
+    if any(getattr(cfg.data, k, None) for k in ("path", "train_path", "val_path")):
+        try:
+            source = source_fingerprint(raw_ds.input_files())
+        except Exception:
+            source = None
+
     cache_path = persist_tokenized(
         ds=raw_ds,
         cfg=cfg,
         text_col=text_col,
         dataset_name=persist_name,
+        source=source,
     )
     return cache_path
 

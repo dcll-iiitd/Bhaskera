@@ -354,7 +354,7 @@ The tokenizer itself is a stateful Ray actor (`TokenizerActor`) loaded once per 
 - **FSDP path:** cast LoRA params to base dtype after `get_peft_model`. AdamW moments are then stored in bf16, which is slightly noisier; this is mitigated by `reduce_dtype=float32` in the `MixedPrecisionPolicy`.
 - **DDP / QLoRA path:** keep PEFT's fp32 default. Casting under DDP is actively harmful — AdamW state is allocated to match param dtype, and at β₂=0.95 with bf16 params the second-moment update quantises most LoRA gradients to zero at typical LRs (~2e-4), starving the optimiser. DDP's autocast already handles the bf16 forward.
 
-Router freezing for MoE LoRA is gated by `cfg.lora.freeze_router=True`. It freezes only parameters of the modules in `profile.router_module_names` (structural detection). The former keyword fallback (`"gate" in name`) also froze every `gate_proj` LoRA adapter and was removed.
+Router freezing for MoE LoRA is gated by `cfg.lora.freeze_router=True`; full fine-tuning uses `cfg.moe.freeze_router` (default `False`). It freezes only parameters of the modules in `profile.router_module_names` (structural detection). The former keyword fallback (`"gate" in name`) also froze every `gate_proj` LoRA adapter and was removed.
 
 Auto-discovered LoRA targets are short names read from one decoder layer; because PEFT matches by suffix anywhere in the tree, `gate_proj` / `up_proj` / `down_proj` would also hit every per-expert Linear. When native experts remain and `lora.include_experts` is false, `apply_lora` passes `exclude_modules=r".*\.(experts|local_experts|routed_experts)\.\d+\..*"`.
 
@@ -375,6 +375,8 @@ Accepted blocks get a `FusedExperts` module (`w_in [E, n_in·I, H]`, `w_out [E, 
 
 **The three-step shard plan** (`distributed.fsdp.wrap_fsdp2`):
 
+0. **fp32 units** for small modules the checkpoint keeps in fp32 (found by dtype — `high_precision_modules`; typically routers from `_keep_in_fp32_modules`): their own `fully_shard` with `param_dtype=float32`, so they are not all-gathered in bf16 inside the layer unit and route like vLLM. A model stored in fp32 overall has none.
+   While per-expert loops remain (`profile.expert_modules` non-empty), the root gets `set_reduce_scatter_unused_params(True)`: each rank only has gradients for the experts its tokens reached, and FSDP2 otherwise reduce-scatters only parameters with a gradient — ranks then issue collectives of different sizes, which misalign and corrupt later all-gathers (measured on a 128-expert model: recomputed layers read weights assembled from 5 of 8 ranks) or hang. This is the FSDP2 counterpart of DDP's forced `find_unused_parameters`.
 1. **Per-expert sharding** (opt-in, `shard_experts_individually=True`, default false; only experts left on the native forward). Note this does **not** save communication: FSDP2 unshards a unit when its module is called and the expert loop calls nearly every expert each step, so it only splits one large all-gather per layer into many latency-bound small ones. Fused experts are two stacked parameters inside the layer's unit.
 2. **Per-decoder-layer sharding.** Each instance of `profile.decoder_layer_cls` is shard-wrapped. `sharding_strategy: SHARD_GRAD_OP` maps to `reshard_after_forward=False` (ZeRO-2: one all-gather per layer per step instead of two, holding unsharded layers between forward and backward); anything else reshards (ZeRO-3).
 3. **Root sharding.** The model itself is shard-wrapped, which finalises the FSDP state and enables `model.clip_grad_norm_(...)` for sharded grads.
@@ -418,7 +420,7 @@ Inside, `_run_epoch` is the workhorse described in §3.2. A few subtleties worth
 
 - **Loss EMA & spike ratio.** A running EMA of the loss (`loss_ema_alpha=0.05`) and the ratio `window_loss / loss_ema` are logged every step. The spike ratio is a cheap leading indicator of divergence — values consistently above 2× usually mean LR is too high or aux loss is fighting the main loss.
 - **Non-finite grad protection.** If `clip_grad_norm_` returns NaN/Inf, the optimizer step is skipped, `optimizer.zero_grad(set_to_none=True)` is called, and the step counter does **not** advance. After `cfg.training.max_grad_skip_steps` consecutive skips the run aborts.
-- **Best-by-loss checkpoint retention.** `save_and_prune` keeps `cfg.checkpoint.keep_last_n` checkpoints sorted by ascending `avg_loss` — not by step.
+- **Newest-N checkpoint retention.** `save_and_prune` keeps the newest `cfg.checkpoint.keep_last_n` complete checkpoints, so a resume always continues from the latest step (pick the best checkpoint afterwards with `bhaskera-export --all`). Resume loads the newest checkpoint that has the `.complete` sentinel.
 
 **Pluggable optimizer (`trainer.optim` + `trainer.optimizer_registry`).** `build_optimizer(model, cfg)` dispatches on `cfg.training.optimizer.backend`:
 
@@ -783,7 +785,7 @@ The full lifecycle of one token, from raw JSONL on disk to an entry in MLflow:
                 rank 0 write meta.json + .complete
                           │
                           ▼
-                rank 0 prune to keep_last_n by avg_loss
+                rank 0 prune to the newest keep_last_n
                           │
                           ▼
                     dist.barrier (release)

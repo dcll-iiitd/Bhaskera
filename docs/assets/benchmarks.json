@@ -1,0 +1,170 @@
+{
+  "_note": "Medians of logged runs on 8x H100 80GB SXM (BF16, FSDP2, activation checkpointing); mirrors docs/BENCHMARKS.md. Render with: python docs/assets/make_charts.py",
+  "moe": {
+    "title": "MoE experts: per-expert loop vs. grouped GEMM",
+    "subtitle": "Same model, data and settings; only the expert implementation differs. tok/s, 8x H100 80GB.",
+    "x_label": "tokens per second (8 GPUs, median)",
+    "grouped_label": "Grouped GEMM",
+    "native_label": "Model's own per-expert loop",
+    "rows": [
+      {
+        "label": "Qwen3-30B-A3B",
+        "setup": "full FT, 2k packed (transformers grouped_mm)",
+        "native": 2777,
+        "grouped": 37475
+      },
+      {
+        "label": "Sarvam-30B",
+        "setup": "full FT, 2k packed",
+        "native": 5128,
+        "grouped": 37916
+      },
+      {
+        "label": "Sarvam-30B",
+        "setup": "CPT, 2k",
+        "native": 5601,
+        "grouped": 40290
+      },
+      {
+        "label": "Sarvam-30B",
+        "setup": "LoRA, 32k packed",
+        "native": 12592,
+        "grouped": 56628
+      },
+      {
+        "label": "Sarvam-30B",
+        "setup": "full FT, 32k packed",
+        "native": 11192,
+        "grouped": 51881
+      },
+      {
+        "label": "Sarvam-30B",
+        "setup": "LoRA, 64k packed",
+        "native": 13387,
+        "grouped": 41597
+      },
+      {
+        "label": "Param2-17B-A2.4B",
+        "setup": "full FT, 2k packed",
+        "native": 15321,
+        "grouped": 66351
+      },
+      {
+        "label": "Param2-17B-A2.4B",
+        "setup": "full FT, 32k packed",
+        "native": 34283,
+        "grouped": 78455
+      },
+      {
+        "label": "Param2-17B-A2.4B",
+        "setup": "CPT, 2k",
+        "native": 18027,
+        "grouped": 74701
+      },
+      {
+        "label": "Param2-17B-A2.4B",
+        "setup": "LoRA, 2k",
+        "native": 13361,
+        "grouped": 53842
+      }
+    ]
+  },
+  "short": {
+    "title": "Training throughput at 2,048 tokens (packed)",
+    "subtitle": "UltraChat 200k, real tokens only (no padding), 8x H100 80GB.",
+    "x_label": "tokens per second (8 GPUs, median)",
+    "rows": [
+      {
+        "label": "OLMoE-1B-7B · LoRA (DDP)",
+        "value": 166838
+      },
+      {
+        "label": "OLMoE-1B-7B · full",
+        "value": 128265
+      },
+      {
+        "label": "Qwen1.5-MoE-A2.7B · LoRA",
+        "value": 88466
+      },
+      {
+        "label": "Param2-17B-A2.4B · LoRA",
+        "value": 81851
+      },
+      {
+        "label": "Param2-17B-A2.4B · full",
+        "value": 66351
+      },
+      {
+        "label": "Sarvam-30B · LoRA",
+        "value": 56199
+      },
+      {
+        "label": "Llama-3.1-8B · full",
+        "value": 52974
+      },
+      {
+        "label": "Qwen3-8B · full",
+        "value": 47103
+      },
+      {
+        "label": "Sarvam-30B · full",
+        "value": 37916
+      },
+      {
+        "label": "Qwen3-30B-A3B · full",
+        "value": 37475
+      },
+      {
+        "label": "Gemma-2-9B · full",
+        "value": 35514
+      }
+    ]
+  },
+  "long": {
+    "title": "Long-context training",
+    "subtitle": "LongAlign-10k packed; value · context length per GPU · peak memory per GPU. 8x H100 80GB.",
+    "x_label": "tokens per second (8 GPUs, median)",
+    "rows": [
+      {
+        "label": "Param2-17B-A2.4B · full",
+        "value": 78455,
+        "note": "32k · 31.6 GiB"
+      },
+      {
+        "label": "Sarvam-30B · LoRA",
+        "value": 56628,
+        "note": "32k · 30.0 GiB"
+      },
+      {
+        "label": "Sarvam-30B · full",
+        "value": 51881,
+        "note": "32k · 56.8 GiB"
+      },
+      {
+        "label": "Sarvam-30B · LoRA",
+        "value": 41597,
+        "note": "64k · 46.3 GiB"
+      },
+      {
+        "label": "Llama-3.1-8B · full",
+        "value": 37260,
+        "note": "32k · 26.3 GiB"
+      },
+      {
+        "label": "Qwen3-8B · full",
+        "value": 33818,
+        "note": "32k · 27.9 GiB"
+      },
+      {
+        "label": "Gemma-2-9B · full",
+        "value": 30325,
+        "note": "8k (model max) · 42.5 GiB"
+      },
+      {
+        "label": "Llama-3.1-8B · full",
+        "value": 28062,
+        "note": "64k · 42.2 GiB"
+      }
+    ]
+  }
+}

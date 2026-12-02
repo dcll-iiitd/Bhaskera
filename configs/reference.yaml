@@ -17,7 +17,7 @@ model:
   attn_impl: null                       # flash_attention_2 | sdpa | eager | null (let transformers pick)
                                         # packed long-context training needs flash_attention_2
   trust_remote_code: false              # true for models that ship their own modeling code
-  use_liger_kernel: true                # Triton RMSNorm / RoPE / SwiGLU for model types Liger knows
+  use_liger_kernel: auto                # auto: Liger only where the fused linear-CE head cannot be used (e.g. soft-capped logits); true | false
   quantization: none                    # none | qlora (4-bit NF4 base; requires strategy: ddp + bitsandbytes)
   fused_linear_ce: true                 # LM head + cross-entropy in chunks: no [tokens x vocab] logits
 
@@ -49,14 +49,14 @@ lora:
   dropout: 0.05
   target_modules: ["auto"]              # "auto" = found structurally (attention + MLP projections); or explicit names
   include_experts: false                # MoE: also put adapters on expert projections
-  freeze_router: true                   # MoE: keep router weights frozen
+  freeze_router: true                   # MoE LoRA: keep router weights frozen
   modules_to_save: []                   # modules trained in full alongside LoRA, e.g. [embed_tokens]
 
 moe:
   expert_backend: auto                  # auto | grouped_mm | loop | native (the model's own expert loop)
   aux_loss_weight: 0.01                 # Switch-style load-balancing loss coefficient
   router_dtype: auto                    # auto | float32 (compute nn.Linear router logits in fp32)
-  freeze_router: true                   # parsed but not used — lora.freeze_router controls router freezing
+  freeze_router: false                  # full fine-tuning: freeze router weights (LoRA runs: lora.freeze_router)
   log_expert_utilization: true          # expert load min / max / std, imbalance ratio
   log_every_n_steps: 10
   router_z_loss_weight: 0.001           # parsed but not used yet
@@ -102,7 +102,7 @@ checkpoint:
   save_dir: ./checkpoints               # sharded DCP checkpoints: <save_dir>/step_XXXXXXX
   save_interval: 1
   save_interval_unit: epoch             # epoch | steps
-  keep_last_n: 2                        # retention by lowest average loss
+  keep_last_n: 2                        # keep the newest N complete checkpoints (0 = keep all)
   export_hf: false                      # at the end, write a servable HF directory (vllm serve)
   export_hf_dir: null                   # default <save_dir>/hf_final
 

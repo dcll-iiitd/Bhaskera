@@ -20,7 +20,7 @@ models/
 | 2 | `AutoModelForCausalLM.from_pretrained` | `dtype=` from `model.dtype`; `low_cpu_mem_usage`; QLoRA quantization config when `model.quantization: qlora`. Remote code: `restore_nonpersistent_buffers()` recomputes buffers transformers 5 leaves uninitialised (e.g. RoPE `inv_freq`). A warning is logged if the attention implementation in use differs from the one requested. |
 | 3 | `introspect_model` | `ModelProfile`: decoder-layer class, experts (per-expert `ModuleList` or stacked 3-D containers), routers (weight rows == `num_experts`), LoRA targets, `num_experts` / `experts_per_token`. |
 | 4 | Router buffer precision | fp32 router buffers (e.g. expert-correction bias) restored to fp32 after a bf16 load. |
-| 5 | Liger Kernel | `_apply_liger_kernel_to_instance` (dispatches on `config.model_type`; no-op for unknown types). Failures are warnings. |
+| 5 | Liger Kernel | `model.use_liger_kernel: auto` (default) applies it only when a GPU is present and the fused linear-CE head cannot be used (`fused_ce_blocker`, e.g. soft-capped logits); `true` / `false` force it. `_apply_liger_kernel_to_instance` dispatches on `config.model_type`; failures are warnings. |
 | 6 | `apply_fused_moe` | MoE only, see below. |
 | 7 | `maybe_enable_fused_ce` | `model.fused_linear_ce` (default on); skipped automatically when the model applies final-logit soft-capping. |
 | 8 | `apply_lora` | When `lora.enabled`. |

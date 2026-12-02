@@ -5,7 +5,7 @@ type: software
 authors:
   - name: "Bhaskera contributors"
 version: 3.0.0
-date-released: 2026-11-30
+date-released: 2026-12-01
 license: Apache-2.0
 repository-code: "https://github.com/dcll-iiitd/Bhaskera"
 keywords: [large language models, fine-tuning, mixture of experts, FSDP, long context, vLLM]

@@ -15,6 +15,7 @@ Each example runs as-is on the sample data in [`examples/data/`](../examples/dat
 |---|---|
 | [`examples/sft_full.yaml`](examples/sft_full.yaml) | Full fine-tuning on local chat data (`{"messages": [...]}` per line) |
 | [`examples/sft_lora.yaml`](examples/sft_lora.yaml) | LoRA on local Alpaca-style data (`instruction` / `input` / `output`) |
+| [`examples/lora_hyperparameters.yaml`](examples/lora_hyperparameters.yaml) | Every LoRA and optimizer hyperparameter set and annotated: rank, alpha, dropout, explicit target modules, `modules_to_save`, betas |
 | [`examples/sft_sharegpt_ddp.yaml`](examples/sft_sharegpt_ddp.yaml) | LoRA on ShareGPT conversations with DDP |
 | [`examples/sft_hub_dataset.yaml`](examples/sft_hub_dataset.yaml) | Fine-tuning on a Hub dataset (UltraChat 200k) |
 | [`examples/long_context.yaml`](examples/long_context.yaml) | 32k-token packed SFT, padding-free and document-isolated |

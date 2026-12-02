@@ -1,0 +1,55 @@
+# LoRA with every hyperparameter spelled out — copy this file and change the values.
+# Keys you leave out take the defaults in configs/reference.yaml.
+#
+#   bhaskera-train --config configs/examples/lora_hyperparameters.yaml --num-workers 1
+model:
+  name: Qwen/Qwen2.5-0.5B-Instruct
+data:
+  name: local
+  format: chatml
+  train_path: examples/data/chat.jsonl
+  pack_sequences: true
+
+lora:
+  enabled: true
+  r: 32                      # rank of the update matrices A (r x in) and B (out x r).
+                             #   8-16: light adaptation; 32-64: more capacity (more memory, slower);
+                             #   trainable parameters grow linearly with r.
+  alpha: 64                  # scaling: the update is multiplied by alpha / r.
+                             #   Common choice: alpha = 2 * r. Changing r with alpha fixed changes the
+                             #   effective step size, so re-tune lr if you change only one of them.
+  dropout: 0.05              # dropout on the LoRA input path (0.0 - 0.1 typical)
+  target_modules:            # which Linear layers get adapters.
+    - q_proj                 #   ["auto"] (the default) finds attention + MLP projections structurally,
+    - k_proj                 #   for any architecture. An explicit list uses the module names of
+    - v_proj                 #   *your* model (these are Llama / Qwen / Mistral names); attention-only
+    - o_proj                 #   (q/k/v/o) is cheaper, adding the MLP (gate/up/down) adapts more.
+    - gate_proj
+    - up_proj
+    - down_proj
+  modules_to_save: []        # modules trained in full next to the adapters, e.g. [embed_tokens, lm_head]
+                             #   when you add new tokens. Costs full-size gradients and optimizer state.
+  # MoE models only:
+  include_experts: false     # also put adapters on every expert's projections (much larger adapter;
+                             #   turns off grouped-GEMM experts, which PEFT cannot wrap)
+  freeze_router: true        # keep router weights frozen (recommended: stable expert assignment)
+
+training:
+  batch_size: 1              # rows per GPU per micro-batch
+  grad_accum: 4              # micro-batches per optimizer step (effective batch = GPUs x batch_size x grad_accum)
+  lr: 2.0e-4                 # LoRA tolerates ~10x the full fine-tuning lr; 1e-4 - 3e-4 is typical
+  weight_decay: 0.0          # usually 0 for LoRA (applies to >= 2-D tensors only)
+  warmup_steps: 10           # linear warm-up, then cosine decay to max_steps
+  max_steps: 100
+  max_grad_norm: 1.0         # gradient clipping
+  optimizer:
+    backend: default         # fused AdamW; see configs/examples/optimizers/ for others
+    kwargs:
+      betas: [0.9, 0.999]
+
+checkpoint:
+  enabled: true
+  save_dir: checkpoints/lora_hyperparameters
+  save_interval: 50
+  save_interval_unit: steps
+  keep_last_n: 2

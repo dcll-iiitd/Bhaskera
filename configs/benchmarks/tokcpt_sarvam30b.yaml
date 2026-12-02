@@ -1,0 +1,13 @@
+model:
+  name: sarvamai/sarvam-30b
+  trust_remote_code: true
+data:
+  name: local_cpt
+  is_cpt: true
+  path: data/raw/fineweb-edu-60k
+  seq_len: 2048
+  cache_dir: data/cache
+  num_workers: 32
+  tokenize_batch_size: 128
+  tokenize_compression: snappy
+  prefetch_batches: 2
