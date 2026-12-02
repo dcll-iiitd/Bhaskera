@@ -20,7 +20,7 @@ HERE = Path(__file__).parent
 
 BG0, BG1 = "#070d1c", "#101b35"      # navy gradient (banner sky)
 LINE = "#25365c"                      # panel borders, connectors
-TEXT, MUTED = "#e9eef8", "#8f9dbb"
+TEXT, MUTED = "#f2f5fb", "#a9b5ce"
 GOLD, AMBER = "#f6b73c", "#e8892b"   # the sun
 CYAN, BLUE = "#59b8ff", "#2f7fd6"    # network glow
 PALE = "#f9d48b"                      # light gold
@@ -55,7 +55,8 @@ def _backdrop(w, h, uid, seed):
     ring = "".join(
         f'<circle cx="{cx + r * 0.5 * math.cos(a):.1f}" cy="{cy + r * 0.5 * math.sin(a):.1f}" r="{r * 0.5:.1f}" '
         f'fill="none" stroke="{GOLD}" stroke-opacity="0.06"/>' for a in [i * math.pi / 3 for i in range(6)])
-    return (f'<rect width="{w}" height="{h}" rx="14" fill="url(#bg{uid})"/>{stars}'
+    return (f'<rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="14" fill="url(#bg{uid})" '
+            f'stroke="#2c3d63" stroke-width="1"/>{stars}'
             f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}" fill="none" stroke="{GOLD}" stroke-opacity="0.07"/>'
             f'{ring}')
 
@@ -176,7 +177,8 @@ def moe() -> str:
         gw = x - gx - gap
         parts.append(f'<rect x="{gx - 5}" y="{y_bot - 5}" width="{gw + 10}" height="44" rx="9" fill="none" '
                      f'stroke="{color[e]}" stroke-opacity="0.75" stroke-width="1.3"/>')
-        parts.append(_text(gx + gw / 2, y_bot + 58, f"expert {e}", 12, color[e], "600", "middle"))
+        parts.append(_text(gx + gw / 2, y_bot + 58, f"expert {e}", 12,
+                           "#8cc2f5" if color[e] == BLUE else color[e], "600", "middle"))
         x += 18
     total_w = x - 18 - x0
     parts.append(f'<rect x="{x0 - 14}" y="{y_bot - 14}" width="{total_w + 28}" height="62" rx="12" '
@@ -186,7 +188,8 @@ def moe() -> str:
         tx = x0 + t * (tok_w + gap)
         parts.append(f'<rect x="{tx}" y="{y_top}" width="{tok_w}" height="34" rx="7" fill="none" '
                      f'stroke="{color[e]}" stroke-opacity="0.9" stroke-width="1.4"/>')
-        parts.append(_text(tx + tok_w / 2, y_top + 22, f"t{t}", 12, color[e], "600", "middle"))
+        label = "#8cc2f5" if color[e] == BLUE else color[e]
+        parts.append(_text(tx + tok_w / 2, y_top + 22, f"t{t}", 12, label, "600", "middle"))
     # tokens: rest at their sorted position; animate from sequence order down to it
     for t, e in enumerate(expert_of):
         sx = x0 + t * (tok_w + gap) - pos_bottom[t]

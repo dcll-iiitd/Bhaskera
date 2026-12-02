@@ -19,9 +19,9 @@ HERE = Path(__file__).parent
 # Reference data-viz palette: categorical slots 1-2 (validated adjacent pair,
 # both modes), text inks and recessive grid per mode.
 THEMES = {
-    "light": dict(text="#191919", muted="#666666", grid="#e3e3e3", axis="#bdbdbd",
+    "light": dict(bg="#ffffff", border="#d0d7de", text="#191919", muted="#666666", grid="#e3e3e3", axis="#bdbdbd",
                   s1="#257de0", s2="#f47230"),
-    "dark": dict(text="#efefef", muted="#9c9c9c", grid="#30363d", axis="#545d68",
+    "dark": dict(bg="#0d1117", border="#30363d", text="#efefef", muted="#9c9c9c", grid="#30363d", axis="#545d68",
                  s1="#338ced", s2="#e76624"),
 }
 FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
@@ -61,32 +61,36 @@ def _frame(t, title, subtitle, body, height, scale_max, x_label):
         if v > scale_max * 1.001:
             break
         x = LABEL_W + plot_w * v / scale_max
-        grid.append(f'<line x1="{x:.1f}" y1="70" x2="{x:.1f}" y2="{height - 34}" '
+        grid.append(f'<line x1="{x:.1f}" y1="76" x2="{x:.1f}" y2="{height - 44}" '
                     f'stroke="{t["grid"]}" stroke-width="1"/>')
         lab = "0" if v == 0 else f"{v / 1000:,.0f}k"
-        grid.append(f'<text x="{x:.1f}" y="{height - 18}" fill="{t["muted"]}" font-size="11" '
+        grid.append(f'<text x="{x:.1f}" y="{height - 28}" fill="{t["muted"]}" font-size="11" '
                     f'text-anchor="middle">{lab}</text>')
-    grid.append(f'<text x="{LABEL_W + plot_w / 2:.1f}" y="{height - 2}" fill="{t["muted"]}" '
+    grid.append(f'<text x="{LABEL_W + plot_w / 2:.1f}" y="{height - 12}" fill="{t["muted"]}" '
                 f'font-size="11" text-anchor="middle">{escape(x_label)}</text>')
     return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{height}" '
             f'viewBox="0 0 {W} {height}" font-family="{FONT}" role="img" '
             f'aria-label="{escape(title)}">'
             f'<title>{escape(title)}</title>'
-            f'<text x="8" y="22" fill="{t["text"]}" font-size="16" font-weight="600">{escape(title)}</text>'
-            f'<text x="8" y="42" fill="{t["muted"]}" font-size="12">{escape(subtitle)}</text>'
+            # Solid card: readable even when GitHub shows the variant that does not
+            # match the page theme (<picture> follows the OS setting, not GitHub's).
+            f'<rect x="0.5" y="0.5" width="{W - 1}" height="{height - 1}" rx="10" '
+            f'fill="{t["bg"]}" stroke="{t["border"]}"/>'
+            f'<text x="18" y="28" fill="{t["text"]}" font-size="16" font-weight="600">{escape(title)}</text>'
+            f'<text x="18" y="48" fill="{t["muted"]}" font-size="12">{escape(subtitle)}</text>'
             + "".join(grid) + body + "</svg>")
 
 
 def moe_chart(t, rows, meta):
     vmax = max(max(r["native"], r["grouped"]) for r in rows) * 1.05
     plot_w = W - LABEL_W - RIGHT_PAD
-    y = 86
+    y = 94
     parts = []
     # legend (two series): swatch + text-token label
     lx = LABEL_W
     for color, name in ((t["s1"], meta["grouped_label"]), (t["s2"], meta["native_label"])):
-        parts.append(f'<rect x="{lx}" y="56" width="10" height="10" rx="2" fill="{color}"/>'
-                     f'<text x="{lx + 15}" y="65" fill="{t["text"]}" font-size="12">{escape(name)}</text>')
+        parts.append(f'<rect x="{lx}" y="62" width="10" height="10" rx="2" fill="{color}"/>'
+                     f'<text x="{lx + 15}" y="71" fill="{t["text"]}" font-size="12">{escape(name)}</text>')
         lx += 34 + int(7.2 * len(name))
     for r in rows:
         parts.append(f'<text x="{LABEL_W - 12}" y="{y + BAR_H + 4}" fill="{t["text"]}" '
@@ -106,14 +110,14 @@ def moe_chart(t, rows, meta):
             parts.append(f'<text x="{LABEL_W + w + 6:.1f}" y="{yy + BAR_H - 4}" fill="{t["text"]}" '
                          f'font-size="11.5" font-weight="{weight}">{escape(txt)}</text>')
         y += 2 * BAR_H + GAP + GROUP_GAP
-    height = y + 34
+    height = y + 44
     return _frame(t, meta["title"], meta["subtitle"], "".join(parts), height, vmax, meta["x_label"])
 
 
 def single_chart(t, rows, meta):
     vmax = max(r["value"] for r in rows) * 1.05
     plot_w = W - LABEL_W - RIGHT_PAD
-    y = 70
+    y = 76
     parts = []
     for r in rows:
         w = plot_w * r["value"] / vmax
@@ -125,7 +129,7 @@ def single_chart(t, rows, meta):
         parts.append(f'<text x="{LABEL_W + w + 6:.1f}" y="{y + BAR_H - 3}" fill="{t["text"]}" '
                      f'font-size="11.5">{escape(txt)}</text>')
         y += BAR_H + 2 + 10
-    height = y + 40
+    height = y + 50
     return _frame(t, meta["title"], meta["subtitle"], "".join(parts), height, vmax, meta["x_label"])
 
 
