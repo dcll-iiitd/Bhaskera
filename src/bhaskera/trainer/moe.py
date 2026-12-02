@@ -54,6 +54,15 @@ _KIND_GATE  = "gate"   # (T, 1)            — scalar gate weight
 # Helpers
 # ---------------------------------------------------------------------------
 
+_WARNED: set = set()
+
+
+def _warn_once(msg: str) -> None:
+    if msg not in _WARNED:
+        _WARNED.add(msg)
+        logger.warning(msg)
+
+
 def _normalize_router_logits(router_logits) -> list[torch.Tensor]:
     """
     Return a flat list of Tensors from whatever router_logits contains.
@@ -149,7 +158,9 @@ def extract_aux_loss(
 
     router_logits = getattr(out, "router_logits", None)
     if router_logits is not None:
-        return _load_balancing_loss_from_logits(router_logits, profile, token_mask)
+        return _load_balancing_loss_from_logits(
+            router_logits, profile, token_mask,
+            router_indices=getattr(out, "router_indices", None))
 
     return None
 
@@ -162,6 +173,7 @@ def _load_balancing_loss_from_logits(
     router_logits,
     profile: ModelProfile,
     token_mask: Optional[torch.Tensor] = None,
+    router_indices: Optional[list] = None,
 ) -> Optional[torch.Tensor]:
     """
     Switch-Transformer-style load-balancing loss, averaged across layers.
@@ -173,9 +185,15 @@ def _load_balancing_loss_from_logits(
         P_i = mean routing probability for expert i      (grad)
         N   = number of experts considered in this layer
 
-    Works for all three logit shapes (_KIND_FULL / _KIND_TOPK / _KIND_GATE)
-    without any model-name checks — shape classification is driven entirely
-    by the ModelProfile.
+    f_i comes from the experts the router actually selected when those ids
+    are available (``router_indices``, captured from routers that return
+    them — sigmoid routers with a correction bias or group limits do not
+    select by softmax top-k); otherwise from a top-k of the full logits.
+
+    Top-k-only router outputs ([T, k] scores, no full logits) need the
+    selected ids: P_i is then the mean routing weight assigned to expert i.
+    Without ids that layer is skipped — a loss built from [T, k] scores
+    alone is a constant with zero gradient.
     """
     normalized = _normalize_router_logits(router_logits)
     if not normalized:
@@ -187,12 +205,21 @@ def _load_balancing_loss_from_logits(
         flat_mask = None
         if token_mask is not None:
             flat_mask = token_mask.reshape(-1).to(torch.bool)
-        for logits in normalized:
+        indices = list(router_indices) if router_indices else [None] * len(normalized)
+        indices += [None] * (len(normalized) - len(indices))
+        for logits, idx in zip(normalized, indices):
             kind = _infer_logit_kind(logits, profile)
+            if idx is not None:
+                idx = idx.reshape(-1, idx.shape[-1])
+                if idx.shape[0] != logits.shape[0]:
+                    idx = None
             # Padding tokens are routed too; leaving them in skews both the
             # dispatch fractions and the mean probabilities.
             if flat_mask is not None and logits.shape[0] == flat_mask.numel():
-                logits = logits[flat_mask.to(logits.device)]
+                m = flat_mask.to(logits.device)
+                logits = logits[m]
+                if idx is not None:
+                    idx = idx[m.to(idx.device)]
             logits = logits.float()
 
             if kind == _KIND_GATE:
@@ -205,8 +232,11 @@ def _load_balancing_loss_from_logits(
                 # token fractions via a hard top-k mask.
                 probs = torch.softmax(logits, dim=-1)           # (T, E)
                 n_experts = logits.shape[-1]
-                k = min(profile.experts_per_token or 1, n_experts)
-                top_idx = probs.topk(k, dim=-1).indices         # (T, k)
+                if idx is not None:                             # what the router chose
+                    top_idx = idx.to(probs.device).long()
+                else:
+                    k = min(profile.experts_per_token or 1, n_experts)
+                    top_idx = probs.topk(k, dim=-1).indices     # (T, k)
                 mask = torch.zeros_like(probs)
                 mask.scatter_(1, top_idx, 1.0)                  # (T, E)
                 f = mask.mean(dim=0)                            # (E,) no grad
@@ -214,19 +244,23 @@ def _load_balancing_loss_from_logits(
                 per_layer.append((f * p).sum() * n_experts)
 
             elif kind == _KIND_TOPK:
-                # Router only emits scores for the already-selected k experts.
-                # Every column corresponds to one selected expert, so the
-                # "dispatch fraction" is uniform (1/k) across all columns.
-                # We still let the probability term carry the gradient signal.
-                probs = torch.softmax(logits, dim=-1)           # (T, k)
-                n_cols = logits.shape[-1]                       # == k
-                # f_i = 1/k for all i (uniform by construction)
-                f = torch.full(
-                    (n_cols,), 1.0 / n_cols,
-                    dtype=probs.dtype, device=probs.device,
-                )
-                p = probs.mean(dim=0)                           # (k,) grad
-                per_layer.append((f * p).sum() * n_cols)
+                # Scores for the k selected experts only. The expert each
+                # column belongs to is needed: without it every column is
+                # "1/k of the dispatch" and the loss is a constant.
+                if idx is None:
+                    _warn_once("MoE aux loss: router returns only top-k scores and no expert ids; "
+                               "load balancing is skipped for those layers.")
+                    continue
+                n_experts = profile.num_experts or int(idx.max().item()) + 1
+                idx = idx.to(logits.device).long()
+                weights = torch.softmax(logits, dim=-1)                       # (T, k) grad
+                P = torch.zeros(logits.shape[0], n_experts, dtype=weights.dtype,
+                                device=weights.device).scatter_add(1, idx, weights)
+                f = torch.zeros(n_experts, dtype=weights.dtype, device=weights.device)
+                f = f.scatter_add(0, idx.reshape(-1),
+                                  torch.ones(idx.numel(), dtype=weights.dtype, device=weights.device))
+                f = f / max(1, idx.numel())                                   # no grad
+                per_layer.append((f * P.mean(dim=0)).sum() * n_experts)
 
         if not per_layer:
             return None
@@ -235,6 +269,29 @@ def _load_balancing_loss_from_logits(
     except Exception as e:
         logger.warning(f"Failed to compute load-balancing loss: {e}")
         return None
+
+
+def router_z_loss(out, profile: ModelProfile, token_mask: Optional[torch.Tensor] = None
+                  ) -> Optional[torch.Tensor]:
+    """
+    ST-MoE router z-loss: mean over layers of mean_t(logsumexp(router_logits_t)^2).
+
+    Keeps router logits small (fp32/bf16 routing stays numerically stable).
+    Needs full router logits ([T, num_experts]); returns None otherwise.
+    """
+    if not profile.is_moe:
+        return None
+    logits_list = _normalize_router_logits(getattr(out, "router_logits", None) or [])
+    flat_mask = token_mask.reshape(-1).to(torch.bool) if token_mask is not None else None
+    per_layer = []
+    for logits in logits_list:
+        if profile.num_experts and logits.shape[-1] != profile.num_experts:
+            continue
+        if flat_mask is not None and logits.shape[0] == flat_mask.numel():
+            logits = logits[flat_mask.to(logits.device)]
+        if logits.numel():
+            per_layer.append(torch.logsumexp(logits.float(), dim=-1).pow(2).mean())
+    return torch.stack(per_layer).mean() if per_layer else None
 
 
 # ---------------------------------------------------------------------------
@@ -330,6 +387,7 @@ class RouterLogitsCollector:
     def __init__(self, model: torch.nn.Module, profile: ModelProfile) -> None:
         self.profile = profile
         self.logits: list[torch.Tensor] = []
+        self.indices: list = []          # selected expert ids per layer (None if not exposed)
         self._armed = False
         self._handles = []
         routers = tuple(profile.router_module_names)
@@ -347,10 +405,18 @@ class RouterLogitsCollector:
             t for t in (output if isinstance(output, (tuple, list)) else ())
             if isinstance(t, torch.Tensor)
         ]
-        for t in cands:
-            if t.is_floating_point() and t.dim() >= 2 and (E == 0 or t.shape[-1] == E):
-                self.logits.append(t.reshape(-1, t.shape[-1]))
-                return
+        logits = next((t for t in cands if t.is_floating_point() and t.dim() >= 2
+                       and (E == 0 or t.shape[-1] == E)), None)
+        if logits is None:
+            return
+        rows = logits.reshape(-1, logits.shape[-1]).shape[0]
+        # Routers that return the experts they chose (tuple outputs): keep the
+        # ids so the load-balancing loss counts real dispatch.
+        idx = next((t for t in cands if not t.is_floating_point() and t.dim() >= 1
+                    and t.numel() and t.numel() % rows == 0 and t.numel() // rows <= max(E, 1)
+                    and t.numel() // rows >= 1), None)
+        self.logits.append(logits.reshape(-1, logits.shape[-1]))
+        self.indices.append(None if idx is None else idx.reshape(rows, -1).detach())
 
     def capture(self):
         import contextlib
@@ -358,6 +424,7 @@ class RouterLogitsCollector:
         @contextlib.contextmanager
         def _ctx():
             self.logits = []
+            self.indices = []
             self._armed = True
             try:
                 yield self
@@ -368,4 +435,5 @@ class RouterLogitsCollector:
     def as_output(self):
         """Duck-typed stand-in for a model output carrying router_logits."""
         import types
-        return types.SimpleNamespace(router_logits=list(self.logits))
+        return types.SimpleNamespace(router_logits=list(self.logits),
+                                     router_indices=list(self.indices))

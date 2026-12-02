@@ -47,6 +47,7 @@ class _FusedCEHead(nn.Linear):
     """nn.Linear whose forward returns a CE loss while labels are armed."""
 
     _bhaskera_labels: Optional[torch.Tensor] = None
+    _bhaskera_reduction: str = "mean"
 
     def forward(self, hidden: torch.Tensor) -> torch.Tensor:  # type: ignore[override]
         labels = self._bhaskera_labels
@@ -55,15 +56,17 @@ class _FusedCEHead(nn.Linear):
         # Causal shift identical to HF ForCausalLMLoss: predict t+1 from t.
         h = hidden[..., :-1, :].reshape(-1, hidden.shape[-1])
         y = labels[..., 1:].reshape(-1).to(h.device)
-        return _linear_ce(h, self.weight, self.bias, y)
+        return _linear_ce(h, self.weight, self.bias, y, self._bhaskera_reduction)
 
 
-def _linear_ce(h, weight, bias, y) -> torch.Tensor:
+def _linear_ce(h, weight, bias, y, reduction: str = "mean") -> torch.Tensor:
+    """CE of ``h @ weight.T (+ bias)`` against ``y`` without materialising all logits;
+    ``reduction`` "mean" (over non-ignored targets) or "sum"."""
     try:
         from liger_kernel.transformers.fused_linear_cross_entropy import (
             LigerFusedLinearCrossEntropyLoss,
         )
-        return LigerFusedLinearCrossEntropyLoss(ignore_index=-100, reduction="mean")(
+        return LigerFusedLinearCrossEntropyLoss(ignore_index=-100, reduction=reduction)(
             weight, h, y, bias,
         )
     except ImportError:
@@ -76,11 +79,12 @@ def _linear_ce(h, weight, bias, y) -> torch.Tensor:
         logits = F.linear(hc, weight, bias).float()
         return F.cross_entropy(logits, yc, ignore_index=-100, reduction="sum")
 
-    n_valid = (y != -100).sum().clamp_min(1)
     total = h.new_zeros((), dtype=torch.float32)
     for hc, yc in zip(h.split(_CHUNK_TOKENS), y.split(_CHUNK_TOKENS)):
         total = total + checkpoint(_chunk_loss, hc, yc, use_reentrant=False)
-    return total / n_valid
+    if reduction == "sum":
+        return total
+    return total / (y != -100).sum().clamp_min(1)
 
 
 def _unwrap(model: nn.Module) -> nn.Module:
@@ -124,15 +128,17 @@ def maybe_enable_fused_ce(model: nn.Module, cfg) -> bool:
 
 
 @contextlib.contextmanager
-def labels_for(model: nn.Module, labels: torch.Tensor):
-    """Arm the fused head with ``labels`` for exactly one forward."""
+def labels_for(model: nn.Module, labels: torch.Tensor, reduction: str = "mean"):
+    """Arm the fused head with ``labels`` (and the loss reduction) for exactly one forward."""
     # PEFT's modules_to_save wraps the head in a container holding copies;
     # arm every fused head underneath so whichever copy is active sees it.
     heads = [m for m in find_head(model).modules() if isinstance(m, _FusedCEHead)]
     for h in heads:
         h._bhaskera_labels = labels
+        h._bhaskera_reduction = reduction
     try:
         yield
     finally:
         for h in heads:
             h._bhaskera_labels = None
+            h._bhaskera_reduction = "mean"

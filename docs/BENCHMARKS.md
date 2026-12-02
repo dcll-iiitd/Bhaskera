@@ -182,6 +182,13 @@ MFU is deliberately not reported: it depends on a FLOP-counting convention (caus
 - **FineWeb-Edu** (`HuggingFaceFW/fineweb-edu`, `sample-10BT`, first 60,000 documents) for continual pre-training: concatenated into continuous 2,048-token rows (no padding), all tokens trained.
 - **LongAlign-10k** (`THUDM/LongAlign-10k`, file `long.jsonl`, 9,888 long-document QA conversations; the dataset's own length field spans 8.2k–65.5k tokens, median 12.6k, p90 35.8k), assistant-only labels, packed. Conversations longer than `seq_len` are truncated.
 
+### Status of these numbers
+
+- **Measured, single run per configuration.** Each row is one logged run of the released code on the stated hardware. Medians and min–max ranges are taken over that run's steps after the first 5 (warm-up and startup excluded); they show step-to-step variation, not run-to-run variation. Repeated runs of the grouped-GEMM Sarvam configurations on different days agreed within 1–2%.
+- **Global batch.** Every row uses 8 GPUs; one optimizer step processes 8 × micro-batch rows (no gradient accumulation), i.e. 32 rows of 2,048 tokens at 2k and 8 rows at 32k / 64k (the 2-node row: 12).
+- **Exact inputs.** Model revisions (Hugging Face commit): Llama-3.1-8B-Instruct `0e9e39f2`, Qwen3-8B `b968826d`, Gemma-2-9B-it `11c9b309`, OLMoE-1B-7B-0924 `6d84c485`, Qwen1.5-MoE-A2.7B `1a758c50`, Param2-17B-A2.4B-Thinking `a4961823`, Sarvam-30B `2784c524`, Qwen3-30B-A3B `ad44e777`. Datasets: UltraChat 200k `8049631c`, FineWeb-Edu `87f09149` (first 60,000 documents of `sample-10BT`), LongAlign-10k `long.jsonl` from the dataset repository.
+- **Not independently reproduced.** These are the maintainers' measurements; run the configs below on the same GPU type to check them.
+
 ### Reproducing
 
 ```bash

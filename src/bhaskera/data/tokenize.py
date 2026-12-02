@@ -99,6 +99,7 @@ def _verify_cache(
     is_cpt: bool = False,
     pack_sequences: bool = False,
     train_on_inputs: bool = False,
+    format_options: Optional[dict] = None,
 ) -> bool:
     meta_path = os.path.join(cache_path, "metadata.json")
     if not os.path.isfile(meta_path):
@@ -130,6 +131,9 @@ def _verify_cache(
     if format_name is not None and meta.get("format_name") != format_name:
         return False
 
+    if format_options is not None and (meta.get("format_options") or {}) != (format_options or {}):
+        return False
+
     parquet_files = list(Path(cache_path).glob("*.parquet"))
     if not parquet_files:
         return False
@@ -142,19 +146,44 @@ def _compute_num_partitions(cfg, world_size: int) -> int:
     return ((base + world_size - 1) // world_size) * world_size
 
 
+_FULL_HASH_MAX = 256 * 1024 * 1024     # hash whole files up to 256 MiB
+_SAMPLE = 64 * 1024
+
+
+def _content_signature(path: str) -> str:
+    """
+    SHA-256 of a file's content: complete up to 256 MiB; above that the first
+    and last MiB plus 16 evenly spaced 64 KiB samples (and the size), so huge
+    corpora are not re-read in full on every run.
+    """
+    size = os.path.getsize(path)
+    h = hashlib.sha256(str(size).encode())
+    with open(path, "rb") as f:
+        if size <= _FULL_HASH_MAX:
+            for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
+                h.update(chunk)
+        else:
+            offsets = [0, size - 1024 * 1024] + [size * i // 17 for i in range(1, 17)]
+            for off in offsets:
+                f.seek(max(0, off))
+                h.update(f.read(1024 * 1024 if off in (0, size - 1024 * 1024) else _SAMPLE))
+    return ("sha256:" if size <= _FULL_HASH_MAX else "sha256-sampled:") + h.hexdigest()
+
+
 def source_fingerprint(files) -> Optional[list]:
     """
-    ``[[file name, size in bytes], ...]`` for local raw files, or None.
+    ``[[file name, size, content signature], ...]`` for local raw files, or None.
 
     The cache directory name does not include where the raw data came from
-    (so the same config gives the same name on every machine). The record in
-    ``metadata.json`` is what stops two *different* local corpora tokenized
-    with otherwise identical settings from sharing one cache.
+    (so the same config gives the same name on every machine). This record in
+    ``metadata.json`` is what stops a *different* corpus — another file of the
+    same name and size, or a file edited in place — from reusing a cache.
+    Content-based, so a copied dataset still matches on another machine.
     """
     out = []
     for f in files or ():
         try:
-            out.append([os.path.basename(f), os.path.getsize(f)])
+            out.append([os.path.basename(f), os.path.getsize(f), _content_signature(f)])
         except OSError:
             return None
     return sorted(out) or None
@@ -196,7 +225,7 @@ def persist_tokenized(
 
     def _valid(path):
         return _verify_cache(path, model_name, seq_len, dataset_name, format_name,
-                             is_cpt, pack_sequences, train_on_inputs)
+                             is_cpt, pack_sequences, train_on_inputs, format_options)
 
     if source and _valid(cache_path):
         cached = _cached_source(cache_path)
@@ -216,28 +245,50 @@ def persist_tokenized(
         logger.info(f"Tokenizer cache hit -> {cache_path}")
         return cache_path
 
-    if cfg.data.overwrite_cache and os.path.exists(cache_path):
-        import shutil
-        shutil.rmtree(cache_path)
+    import shutil
+    import uuid
 
+    # Build in a private directory and publish it with one rename, metadata
+    # last: readers never see a partial cache, an interrupted build leaves
+    # only a *.tmp-* directory behind, and concurrent builders cannot mix
+    # their files (the first to finish wins, the others discard theirs).
+    tmp = f"{cache_path}.tmp-{uuid.uuid4().hex[:8]}"
     tokenized_ds = _apply_map_batches(ds, cfg, text_col)
-
-    Path(cache_path).mkdir(parents=True, exist_ok=True)
-    tokenized_ds.write_parquet(
-        cache_path,
-        compression=cfg.data.tokenize_compression,
-        num_rows_per_file=50_000,
-    )
-
+    Path(tmp).mkdir(parents=True, exist_ok=False)
     try:
-        num_rows = tokenized_ds.count()
-    except Exception:
-        num_rows = -1
-
-    _write_metadata(
-        cache_path, model_name, seq_len, dataset_name, num_rows,
-        format_name, format_options, is_cpt, pack_sequences, train_on_inputs, source
-    )
+        tokenized_ds.write_parquet(
+            tmp,
+            compression=cfg.data.tokenize_compression,
+            num_rows_per_file=50_000,
+        )
+        # Row count from the parquet footers (count() would re-run the whole
+        # lazy tokenisation pipeline).
+        try:
+            import pyarrow.parquet as pq
+            num_rows = sum(pq.ParquetFile(f).metadata.num_rows for f in Path(tmp).glob("*.parquet"))
+        except Exception:
+            num_rows = -1
+        if not list(Path(tmp).glob("*.parquet")):
+            raise RuntimeError(f"tokenisation wrote no rows to {tmp}")
+        _write_metadata(
+            tmp, model_name, seq_len, dataset_name, num_rows,
+            format_name, format_options, is_cpt, pack_sequences, train_on_inputs, source
+        )
+        if os.path.exists(cache_path):
+            if _valid(cache_path) and not cfg.data.overwrite_cache:
+                shutil.rmtree(tmp, ignore_errors=True)        # a concurrent build won
+                logger.info(f"Tokenizer cache published concurrently -> {cache_path}")
+                return cache_path
+            shutil.rmtree(cache_path)                          # stale / partial / overwrite
+        try:
+            os.rename(tmp, cache_path)
+        except OSError:
+            if not _valid(cache_path):
+                raise
+            shutil.rmtree(tmp, ignore_errors=True)            # lost the race to an identical build
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
 
     logger.info(f"Tokenization complete -> {cache_path}")
     return cache_path
@@ -575,20 +626,16 @@ class TokenizerActor:
 
             if not ids: continue
 
-            # Determine whether this conversation has any trainable
-            # (non -100) label *before* truncating to seq_len. A
-            # conversation that has real assistant content beyond the
-            # truncation boundary is still legitimate data -- it just
-            # loses its label supervision for this particular window --
-            # and should be kept as a real (if fully-masked) row, not
-            # silently dropped as if it never had an assistant turn at
-            # all (that case, e.g. test_conversation_without_assistant,
-            # is genuinely degenerate and should still be filtered out).
-            has_label = any(l != -100 for l in lbls)
-
             if len(ids) > self.seq_len:
                 ids = ids[:self.seq_len]
                 lbls = lbls[:self.seq_len]
+
+            # Keep a row only if a supervised token survives truncation. A
+            # conversation whose answer starts beyond seq_len has nothing to
+            # learn from in this window: as a fully-masked row it only costs
+            # compute, and a micro-batch made of such rows has zero target
+            # tokens (0/0 in a mean loss). Same rule as the packed branch.
+            has_label = any(l != -100 for l in lbls)
 
             pad_len = self.seq_len - len(ids)
             pos_ids = list(range(len(ids)))
@@ -717,6 +764,7 @@ def _apply_map_batches(
     # training, CrossEntropyLoss(reduction='mean') sees zero non-ignored
     # tokens in that batch, i.e. a 0/0 -> NaN loss for that step. Filter it
     # out unconditionally rather than only for is_cpt/pack_sequences.
-    ds = ds.filter(lambda row: bool(np.sum(row["attention_mask"]) > 0))
+    ds = ds.filter(lambda row: bool(np.sum(row["attention_mask"]) > 0)
+                   and bool(np.any(np.asarray(row["labels"]) != -100)))
 
     return ds

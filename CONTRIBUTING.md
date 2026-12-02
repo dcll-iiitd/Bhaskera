@@ -19,7 +19,7 @@ ruff check --select F src/
 pre-commit install             # optional: run the same checks before every commit
 ```
 
-The test suite is CPU-only and builds tiny random models, so it runs anywhere in about 10 seconds. Distributed paths (FSDP2, DDP, Ray, vLLM) are validated by running a job — include the config, GPU type and log excerpt in your pull request.
+The test suite is CPU-only and builds tiny random models, so it runs anywhere in about a minute (including two-process DDP and a local Ray instance). DDP correctness, resume and data sharding are covered by multi-process CPU tests; FSDP2, NCCL and vLLM paths are validated by running a job (see docs/RELEASE_VALIDATION.md) — include the config, GPU type and log excerpt in your pull request.
 
 ## Code style
 

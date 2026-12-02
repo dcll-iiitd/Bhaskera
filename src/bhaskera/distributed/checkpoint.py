@@ -75,6 +75,50 @@ def _dcp_load(state_dict: dict, path: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Per-rank RNG state
+# ---------------------------------------------------------------------------
+
+def _rank() -> int:
+    return dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
+
+
+def _rng_state() -> dict:
+    import random
+
+    import numpy as np
+    state = {"python": random.getstate(), "numpy": np.random.get_state(),
+             "torch": torch.get_rng_state()}
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
+        state["cuda"] = torch.cuda.get_rng_state(torch.cuda.current_device())
+    return state
+
+
+def _save_rng(ckpt_dir: str) -> None:
+    """Each rank writes its own RNG state (dropout, sampling, shuffling continue exactly)."""
+    d = os.path.join(ckpt_dir, "rng")
+    os.makedirs(d, exist_ok=True)
+    torch.save(_rng_state(), os.path.join(d, f"rank_{_rank()}.pt"))
+
+
+def _restore_rng(ckpt_dir: str) -> bool:
+    import random
+
+    import numpy as np
+    path = os.path.join(ckpt_dir, "rng", f"rank_{_rank()}.pt")
+    if not os.path.exists(path):
+        logger.warning(f"{ckpt_dir} has no RNG state for rank {_rank()} (older checkpoint or a "
+                       "different number of ranks): random streams restart from the seed")
+        return False
+    state = torch.load(path, weights_only=False)
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.set_rng_state(state["torch"])
+    if "cuda" in state and torch.cuda.is_available():
+        torch.cuda.set_rng_state(state["cuda"], torch.cuda.current_device())
+    return True
+
+
+# ---------------------------------------------------------------------------
 # Checkpoint path helpers
 # ---------------------------------------------------------------------------
 
@@ -153,6 +197,7 @@ def save_checkpoint(
 
     _dcp_save({"model": model_sd}, os.path.join(tmp_path, "model"))
     _dcp_save({"optim": optim_sd}, os.path.join(tmp_path, "optim"))
+    _save_rng(tmp_path)
 
     # All ranks must finish writing before rank-0 renames
     if dist.is_available() and dist.is_initialized():
@@ -244,6 +289,7 @@ def maybe_resume(
             meta = json.load(f)
         start_step = int(meta.get("step", start_step))
 
+    _restore_rng(ckpt_path)
     logger.info(f"Resume complete — starting from step {start_step}")
     return start_step,meta
 

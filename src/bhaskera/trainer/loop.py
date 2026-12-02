@@ -52,7 +52,12 @@ from .eval_lifecycle import (
     cursor_to_checkpoint_metadata,
     _skip_torch_batches,
 )
-from .moe import RouterLogitsCollector, compute_expert_utilization, extract_aux_loss
+from .moe import (
+    RouterLogitsCollector,
+    compute_expert_utilization,
+    extract_aux_loss,
+    router_z_loss,
+)
 from .optim import build_optimizer, build_scheduler
 from .precision import resolve_autocast_dtype
 from bhaskera.evaluation import Evaluator
@@ -64,11 +69,77 @@ logger = logging.getLogger(__name__)
 # FSDP2 + DDP gradient-sync helper
 # ---------------------------------------------------------------------------
 
-def _causal_lm_ce(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
-    """Mean next-token CE over non-ignored labels (same as HF ForCausalLMLoss)."""
+def _causal_lm_ce(logits: torch.Tensor, labels: torch.Tensor,
+                  reduction: str = "mean") -> torch.Tensor:
+    """Next-token CE over non-ignored labels (same shift as HF ForCausalLMLoss)."""
     shift_logits = logits[..., :-1, :].reshape(-1, logits.shape[-1]).float()
     shift_labels = labels[..., 1:].reshape(-1).to(shift_logits.device)
-    return torch.nn.functional.cross_entropy(shift_logits, shift_labels, ignore_index=-100)
+    return torch.nn.functional.cross_entropy(shift_logits, shift_labels, ignore_index=-100,
+                                             reduction=reduction)
+
+
+# Models whose forward rejected num_items_in_batch (remote code): use logits.
+_MODEL_LOSS_TAKES_NUM_ITEMS: dict = {}
+
+
+def _dist_on() -> bool:
+    return (torch.distributed.is_available() and torch.distributed.is_initialized()
+            and torch.distributed.get_world_size() > 1)
+
+
+def _agree_min(n: int, device: torch.device) -> int:
+    """The smallest ``n`` over all ranks (every rank must take the same number of micro-steps)."""
+    if not _dist_on():
+        return n
+    t = torch.tensor([n], device=device, dtype=torch.long)
+    torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.MIN)
+    return int(t.item())
+
+
+def _all_reduce_sum(t: torch.Tensor) -> torch.Tensor:
+    if _dist_on():
+        t = t.clone()
+        torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.SUM)
+    return t
+
+
+def _prepare_micro_batch(batch: dict, cfg, packed_mode, autocast_dtype) -> dict:
+    """
+    Model inputs and the exact labels the loss will see for one micro-batch.
+
+    Packed rows are flattened for varlen attention (or given a 4-D
+    block-diagonal mask on SDPA / eager); both rewrite the labels, so the
+    step's target-token count must be taken from this result.
+    """
+    input_ids = batch["input_ids"]
+    attention_mask = batch["attention_mask"]
+    labels = batch["labels"]
+    position_ids = batch.get("position_ids")
+    seq_idx = batch.get("seq_idx")
+    token_mask = attention_mask          # 2-D; survives the packed 4-D rebuild below
+    varlen_kw: dict = {}
+    kernel = None
+    is_packed = seq_idx is not None and getattr(cfg.data, "pack_sequences", False)
+    if is_packed and packed_mode in ("kwargs", "position_ids", "kernel"):
+        from bhaskera.trainer.packing import flatten_packed_batch, varlen_kwargs
+        input_ids, labels, position_ids, cu, max_len = flatten_packed_batch(
+            input_ids, labels, position_ids, seq_idx)
+        attention_mask = None
+        token_mask = torch.ones_like(input_ids)
+        if packed_mode == "kwargs":
+            varlen_kw = varlen_kwargs(cu, max_len)
+        elif packed_mode == "kernel":
+            kernel = (cu, max_len, input_ids.shape[1])
+    elif is_packed:
+        # Non-flash attention (SDPA/eager): an explicit 4-D block-diagonal
+        # mask isolates documents whatever the modeling code does
+        # internally. O(seq_len^2) memory — varlen is the long-context path.
+        from bhaskera.trainer.packing import build_4d_attention_mask, mask_document_starts
+        attention_mask = build_4d_attention_mask(seq_idx, autocast_dtype)
+        labels = mask_document_starts(labels, seq_idx, position_ids)
+    return dict(input_ids=input_ids, attention_mask=attention_mask, labels=labels,
+                position_ids=position_ids, token_mask=token_mask, varlen_kw=varlen_kw,
+                kernel=kernel)
 
 
 def _set_grad_sync(model: torch.nn.Module, enabled: bool) -> None:
@@ -182,10 +253,15 @@ def train(
                             If None (e.g. single-GPU debug without Ray), the old
                             in-line eval path is used as a fallback.
     """
-    device = torch.device(f"cuda:{local_rank}")
+    device = (torch.device(f"cuda:{local_rank}") if torch.cuda.is_available()
+              else torch.device("cpu"))      # CPU: tests and debugging
     train_cfg = cfg.training
     ckpt_cfg = cfg.checkpoint
 
+    if resolve_autocast_dtype(cfg, profile) == torch.float16:
+        # model.dtype: auto on a checkpoint stored in fp16 lands here.
+        raise ValueError("Training in float16 needs loss scaling, which Bhaskera does not "
+                         "implement; set model.dtype: bfloat16 (or float32).")
     optimizer = build_optimizer(model, train_cfg)
     scheduler = build_scheduler(optimizer, train_cfg)
 
@@ -230,7 +306,12 @@ def train(
             "model/world_size": float(world_size),
         }, step=0)
 
-    for epoch in range(train_cfg.num_epochs):
+    # Resume in the epoch the checkpoint was taken in (its cursor), not at 0:
+    # samples_consumed is a position *within* that epoch.
+    start_epoch = int(_resume_cursor.epoch) if step else 0
+    if start_epoch and rank == 0:
+        logger.info(f"Resuming at epoch {start_epoch}, {_samples_consumed} samples into it")
+    for epoch in range(start_epoch, train_cfg.num_epochs):
         step, best_ckpts, _samples_consumed, _tokens_consumed = _run_epoch(
             model=model,
             dataset=dataset,
@@ -335,13 +416,14 @@ def _run_epoch(
 
     moe_cfg = getattr(cfg, "moe", None)
     aux_loss_weight = getattr(moe_cfg, "aux_loss_weight", 0.01) if moe_cfg else 0.01
+    z_loss_weight = float(getattr(moe_cfg, "router_z_loss_weight", 0.0)) if moe_cfg else 0.0
     log_expert_util = (
         profile.is_moe
         and moe_cfg is not None
         and getattr(moe_cfg, "log_expert_utilization", True)
     )
     expert_log_every = getattr(moe_cfg, "log_every_n_steps", 10) if moe_cfg else 10
-    want_aux = bool(profile.is_moe and profile.has_aux_loss)
+    want_aux = bool(profile.is_moe and (profile.has_aux_loss or z_loss_weight > 0))
     # One collector per model (hooks must not be re-registered each epoch).
     router_collector = getattr(model, "_bhaskera_router_collector", None)
     if router_collector is None and want_aux and profile.router_module_names:
@@ -427,48 +509,77 @@ def _run_epoch(
 
     if loader_iter is None:
         loader_iter = iter(loader)
-    while step < train_cfg.max_steps:
-        micro_losses: list[torch.Tensor] = []
-        micro_aux_losses: list[torch.Tensor] = []
-
+    _epoch_exhausted = False
+    _nonfinite_in_a_row = 0
+    max_skips = int(getattr(train_cfg, "max_grad_skip_steps", 100))
+    while step < train_cfg.max_steps and not _epoch_exhausted:
         # Reset window accumulators at the start of each optimizer step.
         window_hardware_tokens = 0
         window_tokens = 0
         window_samples = 0
 
-        # ── Gradient accumulation loop ───────────────────────────────
-        # ── Gradient accumulation loop ───────────────────────────────
-        for micro_step in range(grad_accum):
+        # ── Collect this optimizer step's micro-batches ──────────────
+        # Pulled up front so the step can be normalised by its true number
+        # of target tokens, and so a partial final group (the loader runs
+        # out inside the group) is trained on instead of discarded. Every
+        # rank uses the same micro-batch count (MIN over ranks), keeping
+        # collectives and optimizer steps in lock-step.
+        group: list = []
+        for _ in range(grad_accum):
             try:
-                batch = next(loader_iter)
+                group.append(next(loader_iter))
             except StopIteration:
-                loader_iter = None  # type: ignore[assignment]
                 break
+        n_micro = _agree_min(len(group), device)
+        if n_micro < len(group):
+            logger.warning(f"[rank {rank}] end of epoch: dropping {len(group) - n_micro} "
+                           "micro-batch(es) so every rank takes the same number")
+        group = group[:n_micro]
+        _epoch_exhausted = n_micro < grad_accum
+        if n_micro == 0:
+            break
 
-            input_ids = batch["input_ids"]
-            attention_mask = batch["attention_mask"]
-            token_mask = attention_mask          # 2-D; survives the packed 4-D rebuild below
-            labels = batch["labels"]
+        prepared = [_prepare_micro_batch(b, cfg, packed_mode, autocast_dtype) for b in group]
 
-            # 1. EXTRACT NEW PACKING TENSORS
-            position_ids = batch.get("position_ids")
-            seq_idx = batch.get("seq_idx")
+        # ── Token-level normalisation over the whole step ────────────
+        # The step's loss is the mean cross-entropy over every supervised
+        # target token of every micro-batch on every rank. Each micro-batch
+        # back-propagates its *summed* CE x world_size / N_global; DDP and
+        # FSDP average gradients over ranks (÷ world_size), so the step's
+        # gradient is exactly that of the global token mean. (Averaging
+        # per-micro-batch means instead over-weights short micro-batches
+        # and ranks.) Targets are counted as the loss counts them: shifted
+        # labels that are not -100, after packing transforms.
+        local_targets = torch.stack(
+            [(p["labels"][..., 1:] != -100).sum() for p in prepared]).sum().to(device)
+        n_targets = int(_all_reduce_sum(local_targets.float()).item())
+        if n_targets == 0:
+            logger.warning(f"[epoch {epoch}][step {step}] no supervised target tokens in this "
+                           "step on any rank — skipping it (no optimizer update)")
+            optimizer.zero_grad(set_to_none=True)
+            if throughput is not None:
+                throughput.reset_step_clock()
+            continue
+        loss_scale = float(max(1, world_size)) / n_targets
+        micro_loss_sums: list[torch.Tensor] = []
+        micro_aux_losses: list[torch.Tensor] = []
 
+        for micro_step, prep in enumerate(prepared):
+            batch = group[micro_step]
             try:
-                _bs  = int(input_ids.size(0))
-                _seq = int(input_ids.size(1))
-                window_hardware_tokens += int(input_ids.numel())
+                _bs = int(batch["input_ids"].size(0))
+                _seq = int(batch["input_ids"].size(1))
+                window_hardware_tokens += int(batch["input_ids"].numel())
                 # Kept on device: an .item() here is a host sync on every
-                # micro-step, which stalls the CPU from queueing the next
-                # forward. Materialised once per optimizer step below.
-                window_tokens = window_tokens + attention_mask.sum()
+                # micro-step. Materialised once per optimizer step below.
+                window_tokens = window_tokens + batch["attention_mask"].sum()
                 window_samples += _bs
                 _step_samples_consumed += _bs
-                _step_tokens_consumed  += _bs * _seq
+                _step_tokens_consumed += _bs * _seq
             except Exception:
                 pass
 
-            is_last = (micro_step == grad_accum - 1)
+            is_last = (micro_step == n_micro - 1)
             _set_grad_sync(model, enabled=is_last)
 
             autocast_ctx = (
@@ -476,47 +587,20 @@ def _run_epoch(
                 if use_autocast
                 else contextlib.nullcontext()
             )
+            labels = prep["labels"]
+            token_mask = prep["token_mask"]
+            kernel_ctx = contextlib.nullcontext()
+            if prep["kernel"] is not None:
+                from bhaskera.trainer.packing import varlen_context
+                kernel_ctx = varlen_context(*prep["kernel"])
 
             with autocast_ctx:
-                # 2. DYNAMICALLY HANDLE SDPA vs FLASH ATTENTION 2
-                is_packed = seq_idx is not None and getattr(cfg.data, "pack_sequences", False)
-
-                varlen_kw: dict = {}
-                kernel_ctx = contextlib.nullcontext()
-                if is_packed and packed_mode in ("kwargs", "position_ids", "kernel"):
-                    from bhaskera.trainer.packing import flatten_packed_batch, varlen_kwargs
-                    input_ids, labels, position_ids, cu, max_len = flatten_packed_batch(
-                        input_ids, labels, position_ids, seq_idx)
-                    attention_mask = None
-                    token_mask = torch.ones_like(input_ids)
-                    if packed_mode == "kwargs":
-                        varlen_kw = varlen_kwargs(cu, max_len)
-                    elif packed_mode == "kernel":
-                        from bhaskera.trainer.packing import varlen_context
-                        kernel_ctx = varlen_context(cu, max_len, input_ids.shape[1])
-                elif is_packed:
-                    # Non-flash attention (SDPA/eager): an explicit 4-D
-                    # block-diagonal mask isolates documents whatever the
-                    # modeling code does internally. O(seq_len^2) memory —
-                    # the varlen branch above is the long-context path.
-                    from bhaskera.trainer.packing import (
-                        build_4d_attention_mask, mask_document_starts)
-                    attention_mask = build_4d_attention_mask(seq_idx, autocast_dtype)
-                    labels = mask_document_starts(labels, seq_idx, position_ids)
-
-                # 3. BUILD FORWARD KWARGS
-                forward_kwargs = dict(
-                    input_ids=input_ids,
-                    labels=labels,
-                    use_cache=False,
-                )
-
-                if attention_mask is not None:
-                    forward_kwargs["attention_mask"] = attention_mask
-
-                if position_ids is not None:
-                    forward_kwargs["position_ids"] = position_ids
-                forward_kwargs.update(varlen_kw)
+                forward_kwargs = dict(input_ids=prep["input_ids"], use_cache=False)
+                if prep["attention_mask"] is not None:
+                    forward_kwargs["attention_mask"] = prep["attention_mask"]
+                if prep["position_ids"] is not None:
+                    forward_kwargs["position_ids"] = prep["position_ids"]
+                forward_kwargs.update(prep["varlen_kw"])
 
                 # Router logits come from hooks on the routers (see
                 # RouterLogitsCollector) rather than output_router_logits,
@@ -531,45 +615,50 @@ def _run_epoch(
                 with capture:
                     if profile.fused_ce:
                         # The model skips its own loss (labels=None) and the
-                        # fused LM head returns the mean CE in place of
+                        # fused LM head returns the summed CE in place of
                         # logits; see models/fused_ce.py.
                         from bhaskera.models.fused_ce import labels_for
-                        forward_kwargs["labels"] = None
-                        with labels_for(model, labels):
-                            out = model(**forward_kwargs)
-                        main_loss = out.logits
-                    elif forward_kwargs.get("output_router_logits"):
-                        # HF MoE heads fold router_aux_loss_coef * aux_loss
-                        # into out.loss when labels are given, and the loop
-                        # adds moe.aux_loss_weight * aux_loss on top — the
-                        # aux term was counted twice. Compute pure CE here
-                        # so moe.aux_loss_weight is the only coefficient.
-                        forward_kwargs["labels"] = None
-                        out = model(**forward_kwargs)
-                        main_loss = _causal_lm_ce(out.logits, labels)
+                        with labels_for(model, labels, reduction="sum"):
+                            out = model(labels=None, **forward_kwargs)
+                        loss_sum = out.logits
+                    elif (getattr(profile, "liger_applied", False)
+                          and not forward_kwargs.get("output_router_logits")
+                          and _MODEL_LOSS_TAKES_NUM_ITEMS.get(id(model), True)):
+                        # Liger's own fused loss (no [T, vocab] logits); with
+                        # num_items_in_batch=1 it returns the summed CE.
+                        try:
+                            out = model(labels=labels, num_items_in_batch=1, **forward_kwargs)
+                            loss_sum = out.loss
+                        except TypeError:
+                            _MODEL_LOSS_TAKES_NUM_ITEMS[id(model)] = False
+                            out = model(labels=None, **forward_kwargs)
+                            loss_sum = _causal_lm_ce(out.logits, labels, reduction="sum")
                     else:
-                        out = model(**forward_kwargs)
-                        main_loss = out.loss
+                        # Pure CE from the logits (HF MoE heads would also fold
+                        # their own aux term into out.loss; moe.aux_loss_weight
+                        # is the only aux coefficient).
+                        out = model(labels=None, **forward_kwargs)
+                        loss_sum = _causal_lm_ce(out.logits, labels, reduction="sum")
                 router_out = router_collector.as_output() if (want_aux and router_collector) else out
                 aux_loss = (extract_aux_loss(router_out, profile, token_mask=token_mask)
-                            if want_aux else None)
+                            if want_aux and profile.has_aux_loss else None)
 
+                total_loss = loss_sum * loss_scale
                 if aux_loss is not None:
-                    total_loss = (main_loss + aux_loss_weight * aux_loss) / grad_accum
-                else:
-                    total_loss = main_loss / grad_accum
+                    total_loss = total_loss + aux_loss_weight * aux_loss / n_micro
+                if z_loss_weight > 0 and want_aux:
+                    z = router_z_loss(router_out, profile, token_mask=token_mask)
+                    if z is not None:
+                        total_loss = total_loss + z_loss_weight * z / n_micro
 
                 try:
                     total_loss.backward()
                 finally:
                     kernel_ctx.__exit__(None, None, None)
 
-            micro_losses.append(main_loss.detach())
+            micro_loss_sums.append(loss_sum.detach().float())
             if aux_loss is not None:
                 micro_aux_losses.append(aux_loss.detach())
-
-        if loader_iter is None:
-            break
 
         _set_grad_sync(model, enabled=True)
 
@@ -599,6 +688,13 @@ def _run_epoch(
                 f"Non-finite grad_norm={grad_norm} — skipping optimizer step"
             )
             optimizer.zero_grad(set_to_none=True)
+            _nonfinite_in_a_row += 1
+            if _nonfinite_in_a_row >= max_skips:
+                # grad_norm is reduced over all ranks, so every rank stops here together.
+                raise RuntimeError(
+                    f"{_nonfinite_in_a_row} consecutive optimizer steps had a non-finite gradient "
+                    f"norm (training.max_grad_skip_steps={max_skips}); training is diverging. "
+                    "Lower training.lr, check the data, or raise the limit.")
             if tracker:
                 tracker.log({"train/non_finite_grad": 1.0}, step=step)
             # Reset the throughput clock so this skipped step's wall-time
@@ -611,8 +707,10 @@ def _run_epoch(
         optimizer.step()
         scheduler.step()
         optimizer.zero_grad(set_to_none=True)
+        _nonfinite_in_a_row = 0
 
-        window_loss = torch.stack(micro_losses).mean().item()
+        # Global token-mean CE of this step (same quantity the gradient used).
+        window_loss = (_all_reduce_sum(torch.stack(micro_loss_sums).sum()) / n_targets).item()
         if isinstance(window_tokens, torch.Tensor):
             window_tokens = int(window_tokens.item())
         window_aux = (
@@ -829,7 +927,7 @@ def _run_epoch(
             throughput.reset_step_clock()
 
     if epoch_steps == 0:
-        if rank == 0:
+        if rank == 0 and samples_consumed == 0:   # a resumed, fully-consumed epoch is expected
             logger.warning(
                 f"[epoch {epoch}] produced no optimizer step: each GPU's share of the data "
                 f"is smaller than batch_size x grad_accum ({train_cfg.batch_size} x {grad_accum} rows; "
@@ -857,11 +955,13 @@ def _run_epoch(
         and ckpt_cfg.save_interval_unit != "steps"
         and (epoch + 1) % ckpt_cfg.save_interval == 0
     ):
+        # Saved after the epoch completed: resume starts the next epoch at
+        # its beginning (not "this epoch, fully consumed").
         _ckpt_cursor = DatasetCursor(
-            samples_consumed=_step_samples_consumed,
-            tokens_consumed=_step_tokens_consumed,
+            samples_consumed=0,
+            tokens_consumed=0,
             global_step=step,
-            epoch=epoch,
+            epoch=epoch + 1,
         )
         best_ckpts = save_and_prune(
             model=model,

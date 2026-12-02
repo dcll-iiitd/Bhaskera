@@ -256,7 +256,7 @@ def build_model(cfg, device: torch.device) -> Tuple[torch.nn.Module, ModelProfil
     # adapters attach to Linear children, which Liger does not touch).
     # Done BEFORE FSDP wrap (handled later by distributed.wrap_model)
     # so that sharding sees the final module classes.
-    _maybe_apply_liger_kernel(model, cfg)
+    profile.liger_applied = bool(_maybe_apply_liger_kernel(model, cfg))
 
     # ── Kernel substitution (architecture-agnostic, verified) ───────
     # After Liger so the probe sees final module classes; before LoRA so

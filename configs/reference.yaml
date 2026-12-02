@@ -13,7 +13,7 @@ plugins:
 
 model:
   name: tiiuae/falcon-7b                # Hugging Face Hub id OR a local directory with a HF-format checkpoint
-  dtype: bfloat16                       # bfloat16 | float16 | float32 | auto (checkpoint dtype)
+  dtype: bfloat16                       # bfloat16 | float32 | auto (checkpoint dtype); float16 is rejected (no loss scaling)
   attn_impl: null                       # flash_attention_2 | sdpa | eager | null (let transformers pick)
                                         # packed long-context training needs flash_attention_2
   trust_remote_code: false              # true for models that ship their own modeling code
@@ -59,7 +59,7 @@ moe:
   freeze_router: false                  # full fine-tuning: freeze router weights (LoRA runs: lora.freeze_router)
   log_expert_utilization: true          # expert load min / max / std, imbalance ratio
   log_every_n_steps: 10
-  router_z_loss_weight: 0.001           # parsed but not used yet
+  router_z_loss_weight: 0.0             # ST-MoE router z-loss weight (0.001 is a common choice); 0 = off
 
 training:
   batch_size: 2                         # micro-batch per GPU (rows)
@@ -73,7 +73,7 @@ training:
   grad_clip: 1.0
   seed: 42
   deterministic: false                  # torch deterministic algorithms (slower)
-  max_grad_skip_steps: 100              # parsed but not used yet; non-finite steps are always skipped
+  max_grad_skip_steps: 100              # stop after this many consecutive steps with a non-finite gradient
   optimizer:
     backend: default                    # default (fused AdamW, betas 0.9/0.95) | torch | plugin
     class_name: null                    # backend: torch  -> any torch.optim class name, e.g. RAdam, Adafactor
@@ -82,14 +82,14 @@ training:
   distributed:
     strategy: fsdp                      # fsdp (FSDP2) | ddp
     fsdp:
-      sharding_strategy: FULL_SHARD     # FULL_SHARD | SHARD_GRAD_OP (ZeRO-2 style); HYBRID_SHARD not implemented yet
+      sharding_strategy: FULL_SHARD         # FULL_SHARD | SHARD_GRAD_OP (anything else is rejected)
       transformer_layer_cls: []         # empty = decoder layer class found structurally
       param_dtype: bfloat16
-      reduce_dtype: bfloat16            # float32 recommended for MoE
+      reduce_dtype: float32                 # gradient reduction dtype (what all benchmarks used); auto = float32 for MoE, param_dtype otherwise
       buffer_dtype: bfloat16
       activation_checkpointing: true    # one checkpoint per decoder layer
       shard_experts_individually: false # MoE: one FSDP unit per expert (rarely useful)
-      cpu_offload: false                # not implemented yet (warns)
+      cpu_offload: false                    # not implemented: true is rejected
     ddp:
       find_unused_parameters: false     # forced true for MoE models with native experts
       gradient_as_bucket_view: true

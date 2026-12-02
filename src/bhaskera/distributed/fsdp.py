@@ -61,11 +61,13 @@ def wrap_fsdp2(
     decoder_cls = _resolve_decoder_cls(model, fsdp_cfg, profile)
     strategy = str(fsdp_cfg.sharding_strategy).upper()
     reshard = strategy not in ("SHARD_GRAD_OP", "ZERO2")
+    # Backstop for callers that skip config.validate_config(): never run a
+    # different strategy than the one requested.
     if getattr(fsdp_cfg, "cpu_offload", False):
-        logger.warning("FSDP2: fsdp.cpu_offload is not implemented — parameters stay on GPU")
+        raise ValueError("fsdp.cpu_offload is not implemented; remove it from the config")
     if strategy not in ("FULL_SHARD", "SHARD_GRAD_OP", "ZERO2", "ZERO3"):
-        logger.warning(f"FSDP2: sharding_strategy {strategy!r} is not implemented "
-                       "(no 2-D / hybrid mesh yet) — running FULL_SHARD over all ranks")
+        raise ValueError(f"fsdp.sharding_strategy {strategy!r} is not implemented "
+                         "(no hybrid / 2-D mesh); use FULL_SHARD or SHARD_GRAD_OP")
 
     # Step 0 — small modules the checkpoint keeps in fp32 get fp32 units.
     _shard_high_precision_modules(model, profile, mp_policy, fully_shard, MixedPrecisionPolicy)
@@ -115,10 +117,13 @@ def wrap_fsdp2(
             logger.info("FSDP2: per-expert loops remain — reduce-scattering zero gradients for "
                         "unused experts so every rank's collectives match")
         else:
-            logger.warning(
-                "FSDP2: this PyTorch has no set_reduce_scatter_unused_params; experts running "
-                "as the model's own loop can leave ranks with different gradients and hang. "
-                "Use moe.expert_backend: auto (fused experts) or strategy: ddp.")
+            raise RuntimeError(
+                "FSDP2 with MoE experts running as the model's own per-expert loop needs "
+                "FSDPModule.set_reduce_scatter_unused_params (not in this PyTorch): ranks use "
+                "different experts, and without it their gradient reduce-scatters differ in size "
+                "and hang or corrupt weights. Fix: upgrade PyTorch, use moe.expert_backend: auto "
+                "(grouped-GEMM experts, every expert gets a gradient on every rank), or "
+                "training.distributed.strategy: ddp.")
 
     # Activation checkpointing.
     if fsdp_cfg.activation_checkpointing:

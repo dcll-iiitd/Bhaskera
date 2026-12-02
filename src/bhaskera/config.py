@@ -57,7 +57,9 @@ class LoraConfig:
 @dataclass
 class MoEConfig:
     aux_loss_weight: float = 0.01
-    router_z_loss_weight: float = 0.001
+    # ST-MoE router z-loss: weight x mean(logsumexp(router_logits)^2). Off by
+    # default (0.001 is the value commonly used to stabilise large routers).
+    router_z_loss_weight: float = 0.0
     # Full fine-tuning: freeze the router modules introspection found.
     # LoRA runs use lora.freeze_router instead (default on).
     freeze_router: bool = False
@@ -160,7 +162,9 @@ class FSDPConfig:
     sharding_strategy: str = "FULL_SHARD"
     transformer_layer_cls: list[str] = field(default_factory=list)
     param_dtype: str = "bfloat16"
-    reduce_dtype: str = "bfloat16"
+    # Gradient reduce-scatter dtype. float32 is what every published benchmark
+    # used (dense and MoE); "auto" = float32 for MoE, param_dtype otherwise.
+    reduce_dtype: str = "float32"
     buffer_dtype: str = "bfloat16"
     activation_checkpointing: bool = True
     cpu_offload: bool = False
@@ -370,7 +374,7 @@ def _dict_to_config(raw: dict) -> Config:
         ),
         moe=MoEConfig(
             aux_loss_weight=float(moe_raw.get("aux_loss_weight", 0.01)),
-            router_z_loss_weight=float(moe_raw.get("router_z_loss_weight", 0.001)),
+            router_z_loss_weight=float(moe_raw.get("router_z_loss_weight", 0.0)),
             freeze_router=bool(moe_raw.get("freeze_router", False)),
             log_expert_utilization=bool(moe_raw.get("log_expert_utilization", True)),
             log_every_n_steps=int(moe_raw.get("log_every_n_steps", 10)),
@@ -402,7 +406,7 @@ def _dict_to_config(raw: dict) -> Config:
                     sharding_strategy=fsdp_raw.get("sharding_strategy", "FULL_SHARD"),
                     transformer_layer_cls=list(fsdp_raw.get("transformer_layer_cls", [])),
                     param_dtype=fsdp_raw.get("param_dtype", "bfloat16"),
-                    reduce_dtype=fsdp_raw.get("reduce_dtype", "bfloat16"),
+                    reduce_dtype=fsdp_raw.get("reduce_dtype", "float32"),
                     buffer_dtype=fsdp_raw.get("buffer_dtype", "bfloat16"),
                     activation_checkpointing=bool(fsdp_raw.get("activation_checkpointing", True)),
                     cpu_offload=bool(fsdp_raw.get("cpu_offload", False)),
@@ -533,6 +537,80 @@ def _liger_mode(v) -> Union[bool, str]:
     if s == "auto":
         return "auto"
     raise ValueError(f"model.use_liger_kernel must be true, false or auto (got {v!r})")
+
+
+_FSDP_STRATEGIES = ("FULL_SHARD", "ZERO3", "SHARD_GRAD_OP", "ZERO2")
+_EXPERT_BACKENDS = ("auto", "grouped_mm", "loop", "native")
+_PRECISIONS = ("bfloat16", "float32", "auto")
+
+
+class ConfigError(ValueError):
+    """A configuration that Bhaskera cannot run as written."""
+
+
+def validate_config(cfg: "Config") -> None:
+    """
+    Cross-field checks, run once on the driver before any Ray worker starts.
+
+    Rejects what the runtime does not implement instead of silently doing
+    something else. Raises ConfigError listing every problem found.
+    """
+    errs: list[str] = []
+    t, d, m = cfg.training, cfg.data, cfg.model
+    dist = t.distributed
+    strategy = str(dist.strategy).lower()
+
+    if strategy not in ("fsdp", "ddp"):
+        errs.append(f"training.distributed.strategy={dist.strategy!r}: use fsdp or ddp")
+    if str(m.dtype) not in _PRECISIONS:
+        errs.append(f"model.dtype={m.dtype!r}: training supports bfloat16 or float32"
+                    + (" (float16 needs loss scaling, which Bhaskera does not implement; "
+                       "use bfloat16)" if str(m.dtype) == "float16" else ""))
+    if strategy == "fsdp":
+        f = dist.fsdp
+        if str(f.sharding_strategy).upper() not in _FSDP_STRATEGIES:
+            errs.append(f"training.distributed.fsdp.sharding_strategy={f.sharding_strategy!r} is not "
+                        f"implemented (no hybrid / 2-D mesh); use one of {list(_FSDP_STRATEGIES)}")
+        if f.cpu_offload:
+            errs.append("training.distributed.fsdp.cpu_offload: true is not implemented; remove it")
+        for key in ("param_dtype", "reduce_dtype", "buffer_dtype"):
+            v = str(getattr(f, key))
+            if v not in _PRECISIONS:
+                errs.append(f"training.distributed.fsdp.{key}={v!r}: use bfloat16, float32 or auto"
+                            + (" (float16 needs loss scaling, not implemented)" if v == "float16" else ""))
+        if str(m.quantization).lower() == "qlora":
+            errs.append("model.quantization: qlora needs training.distributed.strategy: ddp "
+                        "(FSDP2 cannot shard 4-bit weights)")
+    if str(m.quantization).lower() == "qlora" and not cfg.lora.enabled:
+        errs.append("model.quantization: qlora trains adapters only: set lora.enabled: true")
+
+    for key in ("batch_size", "grad_accum", "max_steps", "num_epochs"):
+        if int(getattr(t, key)) < 1:
+            errs.append(f"training.{key} must be >= 1 (got {getattr(t, key)})")
+    if int(t.warmup_steps) < 0:
+        errs.append("training.warmup_steps must be >= 0")
+    if int(t.max_grad_skip_steps) < 1:
+        errs.append("training.max_grad_skip_steps must be >= 1")
+
+    if d.is_cpt and d.pack_sequences:
+        errs.append("data.is_cpt and data.pack_sequences are both set: CPT already joins text into "
+                    "full rows; pack_sequences is for SFT conversations. Keep one.")
+    if d.name in ("local", "local_cpt") and not (d.tokenized_path or d.path or d.train_path):
+        errs.append(f"data.name: {d.name} needs data.train_path (or data.path) or data.tokenized_path")
+
+    if str(cfg.moe.expert_backend).lower() not in _EXPERT_BACKENDS:
+        errs.append(f"moe.expert_backend={cfg.moe.expert_backend!r}: use one of {list(_EXPERT_BACKENDS)}")
+    if cfg.moe.router_z_loss_weight < 0 or cfg.moe.aux_loss_weight < 0:
+        errs.append("moe.aux_loss_weight and moe.router_z_loss_weight must be >= 0")
+
+    ck = cfg.checkpoint
+    if str(ck.save_interval_unit) not in ("steps", "epoch"):
+        errs.append(f"checkpoint.save_interval_unit={ck.save_interval_unit!r}: use steps or epoch")
+    if int(ck.save_interval) < 1 or int(ck.keep_last_n) < 0:
+        errs.append("checkpoint.save_interval must be >= 1 and checkpoint.keep_last_n >= 0")
+
+    if errs:
+        raise ConfigError("Invalid configuration:\n  - " + "\n  - ".join(errs))
 
 
 def load_config(path: str) -> Config:

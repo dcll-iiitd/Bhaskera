@@ -217,7 +217,7 @@ pip install -e ".[mlflow,dev]"
 pip install flash-attn --no-build-isolation    # optional
 ```
 
-Check the install with `pytest src/bhaskera/tests src/bhaskera/inference/tests -q` (CPU, about 30 s). FlashAttention builds, CUDA-toolkit matching, multi-machine and SLURM setups: [installation guide](docs/GUIDE.md#installation).
+Check the install with `pytest src/bhaskera/tests src/bhaskera/inference/tests -q` (CPU, about a minute). FlashAttention builds, CUDA-toolkit matching, multi-machine and SLURM setups: [installation guide](docs/GUIDE.md#installation).
 
 ## Quick start
 
@@ -376,6 +376,7 @@ Any causal LM that loads with `AutoModelForCausalLM` — from the Hub or a local
 |---|---|
 | [User guide](docs/GUIDE.md) | installation, CLIs, configuration, workflows (SFT, long context, CPT, QLoRA, evaluation), MoE, export / serving / weight sync, inference, multi-node and SLURM, extending |
 | [Benchmarks](docs/BENCHMARKS.md) | every measured number with ranges, methodology, correctness checks, reproduction |
+| [Release validation](docs/RELEASE_VALIDATION.md) | what was tested for this release, on which hardware and software, and the results |
 | [Architecture](docs/ARCHITECTURE.md) | design reference: process model, module internals, design decisions, extension recipes |
 | [Code flow](docs/CODE_FLOW.md) | call-level walkthrough of a training run |
 | [Config reference](configs/README.md) | every config key; example and benchmark configs |

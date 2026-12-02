@@ -31,6 +31,10 @@ def main() -> None:
     cfg  = load_config(args.config)
     
     load_plugins(cfg)
+    # Reject configurations the runtime does not implement before any
+    # cluster resources are allocated.
+    from bhaskera.config import validate_config
+    validate_config(cfg)
 
     if args.no_dashboard:
         cfg.monitoring.dashboard = False

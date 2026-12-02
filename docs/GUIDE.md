@@ -11,6 +11,7 @@ Everything needed to install Bhaskera, train, export, serve and run inference. D
 - [Export, serving and RL weight sync](#export-serving-and-rl-weight-sync)
 - [Inference](#inference)
 - [Monitoring](#monitoring)
+- [Scope and limits](#scope-and-limits)
 - [Extending Bhaskera](#extending-bhaskera)
 - [Tests](#tests)
 - [Dependencies and validated versions](#dependencies-and-validated-versions)
@@ -67,7 +68,7 @@ Without a GPU: `pip install torch --index-url https://download.pytorch.org/whl/c
 ### Check the install
 
 ```bash
-pytest src/bhaskera/tests src/bhaskera/inference/tests -q    # CPU-only, ~10 s
+pytest src/bhaskera/tests src/bhaskera/inference/tests -q    # CPU-only, about a minute
 bhaskera-diag --num-workers 8                                # NCCL all-reduce + bandwidth on this machine's GPUs
 ```
 
@@ -268,6 +269,24 @@ for g in engine.generate(["Explain attention.", [{"role": "user", "content": "Hi
 - **Trackers**: `mlflow` (rank 0; default store `~/mlflow-runs` — a SQLite database plus artifacts, or `logging.mlflow_tracking_uri` for a server; run config, tags, metrics and the training log are recorded), `wandb` (rank 0), `ray` (Ray Dashboard / Prometheus, every rank); any combination. `bhaskera-dashboard` starts the MLflow UI on the same store, bound to `127.0.0.1` — open it through the `ssh -L` tunnel it prints (`--host 0.0.0.0` to expose it on purpose).
 - **System metrics**: per-GPU utilisation, memory, power, temperature, PCIe / NVLink, throttle reasons; host CPU / memory / disk / network.
 - **MoE**: expert load min / max / std and imbalance ratio.
+
+## Scope and limits
+
+What this release implements and validates, so you know which settings are safe to use. Anything outside this list is rejected when the config is loaded (`config.validate_config`), not silently replaced.
+
+**Implemented and validated on GPUs** (8× H100, see [docs/RELEASE_VALIDATION.md](RELEASE_VALIDATION.md)):
+- Sharding: FSDP2 `FULL_SHARD` (default) and DDP, single node and a 2-node Ray cluster. `SHARD_GRAD_OP` is implemented but not re-validated in this release.
+- Precision: BF16 compute with FP32 gradient reduction (default), or FP32. FP16 is **rejected**: it needs loss scaling, which Bhaskera does not implement.
+- Training: full fine-tuning, LoRA, QLoRA (DDP only), SFT with packing, continual pre-training; checkpoint → resume (weights, optimizer, LR schedule, data position, epoch, per-rank RNG) → HF export → vLLM.
+- MoE: grouped-GEMM experts (verified per block) and the model's own expert loop; under FSDP2 the latter needs `set_reduce_scatter_unused_params` (PyTorch 2.14 has it; older versions fail at start-up with an explanation).
+
+**Loss.** Each optimizer step minimises the mean cross-entropy over every supervised target token of the step — all micro-batches on all ranks — so micro-batches and ranks with more targets weigh more, exactly as in one large batch. A final partial gradient-accumulation group at the end of an epoch is trained on (all ranks take the same number of micro-batches; surplus ones on a rank are dropped with a warning). A step with no supervised token on any rank is skipped.
+
+**Data.** Every training row has at least one supervised target after truncation (others are dropped at tokenisation). Ray Train gives each worker an equal, disjoint share of each epoch; up to `world_size × batch_size − 1` rows per epoch are left out by the equal split and `drop_last`.
+
+**Not implemented:** hybrid / 2-D sharding (HSDP), FSDP CPU offload, tensor / pipeline / context parallelism, FP16 training.
+
+**Memory notes.** Padding-free packing with FlashAttention uses `O(tokens)` attention memory. Without FlashAttention (SDPA / eager), packed rows need a dense block-diagonal mask, `O(seq_len²)` per row — fine at 2k–4k tokens, prohibitive at 32k+. Use `attn_impl: flash_attention_2` for long context.
 
 ## Extending Bhaskera
 
