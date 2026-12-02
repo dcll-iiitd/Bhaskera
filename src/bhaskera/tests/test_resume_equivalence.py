@@ -187,7 +187,12 @@ def _ddp_resume_worker(rank, world, port, save_dir, stop_after, out):
         if rank == 0:
             torch.save(model.module.state_dict(), out)
     finally:
-        dist.destroy_process_group()
+        # Both ranks finish (rank 0 may still be writing its result) before the
+        # group is torn down; gloo aborts if a peer disappears mid-operation.
+        try:
+            dist.barrier()
+        finally:
+            dist.destroy_process_group()
 
 
 def test_two_rank_resume_matches_uninterrupted(tmp_path):

@@ -129,7 +129,12 @@ def _ddp_worker(rank, world, port, out):
         if rank == 0:
             torch.save({k: v for k, v in _delta(model.module).items()}, out)
     finally:
-        dist.destroy_process_group()
+        # Both ranks finish (rank 0 may still be writing its result) before the
+        # group is torn down; gloo aborts if a peer disappears mid-operation.
+        try:
+            dist.barrier()
+        finally:
+            dist.destroy_process_group()
 
 
 def test_two_process_ddp_matches_global_batch_reference(tmp_path):
