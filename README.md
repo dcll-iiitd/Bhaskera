@@ -1,54 +1,44 @@
 <div align="center">
 
-<img src="docs/assets/bhaskera-banner.webp" alt="Bhaskera — the Sun radiating into networks of GPU servers" width="100%">
-
-# Bhaskera
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
+  <img alt="Bhaskera (भास्कर, “maker of light”) — the Sun radiating into networks of GPU servers" src="docs/assets/banner-light.svg" width="100%">
+</picture>
 
 ### Distributed fine-tuning for dense and Mixture-of-Experts LLMs, in plain PyTorch
 
 *Long-context packing, verified MoE kernels and vLLM weight sync — one YAML file, no model-specific code.*
 
 [![Tests](https://github.com/dcll-iiitd/Bhaskera/actions/workflows/tests.yml/badge.svg)](https://github.com/dcll-iiitd/Bhaskera/actions/workflows/tests.yml)
-[![License](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
-[![Version](https://img.shields.io/badge/version-3.0.0-informational)](CHANGELOG.md)
-[![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](#installation)
-[![PyTorch](https://img.shields.io/badge/PyTorch-FSDP2%20%7C%20DDP-EE4C2C?logo=pytorch&logoColor=white)](docs/GUIDE.md)
-[![Transformers](https://img.shields.io/badge/%F0%9F%A4%97%20transformers-5.x-FFD21E)](docs/GUIDE.md#dependencies-and-validated-versions)
-[![vLLM](https://img.shields.io/badge/vLLM-serving%20%26%20weight%20sync-30A2FF)](docs/GUIDE.md#export-serving-and-rl-weight-sync)
-[![Benchmarked on](https://img.shields.io/badge/benchmarked%20on-NVIDIA%20H100-76B900?logo=nvidia&logoColor=white)](docs/BENCHMARKS.md)
+[![License](https://img.shields.io/badge/license-Apache%202.0-e3a72b?labelColor=0a2342)](LICENSE)
+[![Version](https://img.shields.io/badge/version-3.0.0-e3a72b?labelColor=0a2342)](CHANGELOG.md)
+[![Python](https://img.shields.io/badge/python-3.11%2B-0a6cb5?labelColor=0a2342&logo=python&logoColor=white)](#installation)
+[![PyTorch](https://img.shields.io/badge/PyTorch-FSDP2%20%7C%20DDP-0a6cb5?labelColor=0a2342&logo=pytorch&logoColor=white)](docs/GUIDE.md)
+[![Transformers](https://img.shields.io/badge/%F0%9F%A4%97%20transformers-5.x-0a6cb5?labelColor=0a2342)](docs/GUIDE.md#dependencies-and-validated-versions)
+[![vLLM](https://img.shields.io/badge/vLLM-serving%20%26%20weight%20sync-0a6cb5?labelColor=0a2342)](docs/GUIDE.md#export-serving-and-rl-weight-sync)
+[![Benchmarked on](https://img.shields.io/badge/benchmarked%20on-NVIDIA%20H100-0a6cb5?labelColor=0a2342&logo=nvidia&logoColor=white)](docs/BENCHMARKS.md)
 
 [Installation](#installation) · [Quick start](#quick-start) · [Performance](#performance) · [Models](#supported-models) · [Docs](#documentation) · [Changelog](CHANGELOG.md)
 
 <br>
 
-<table><tr><td align="center">
-
-**सं गच्छध्वं सं वदध्वं सं वो मनांसि जानताम् ।<br>देवा भागं यथा पूर्वे संजानाना उपासते ॥**
-
-<sub><i>saṃ gacchadhvaṃ saṃ vadadhvaṃ saṃ vo manāṃsi jānatām ·<br>devā bhāgaṃ yathā pūrve saṃjānānā upāsate</i></sub>
-
-“Move together, speak together, let your minds be in accord —<br>as the gods of old, in harmony, each took their share.”
-
-<sub>— Ṛgveda 10.191.2 · भास्कर (Bhāskara), “maker of light”, is a Sanskrit name for the Sun.</sub>
-
-</td></tr></table>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/verse-dark.svg">
+  <img alt="सं गच्छध्वं सं वदध्वं सं वो मनांसि जानताम् । देवा भागं यथा पूर्वे संजानाना उपासते ॥ — saṃ gacchadhvaṃ saṃ vadadhvaṃ saṃ vo manāṃsi jānatām · devā bhāgaṃ yathā pūrve saṃjānānā upāsate — “Move together, speak together, let your minds be in accord — as the gods of old, in harmony, each took their share.” — — Ṛgveda 10.191.2 · भास्कर (Bhāskara), “maker of light”, is a Sanskrit name for the Sun." src="docs/assets/verse-light.svg" width="100%">
+</picture>
 
 <br>
 
-<table>
-<tr>
-<td align="center" width="25%"><h2>7.4×</h2><sub>faster MoE full fine-tuning<br>grouped GEMM vs. the model's own<br>expert loop · Sarvam-30B</sub></td>
-<td align="center" width="25%"><h2>64k</h2><sub>tokens per GPU<br>full fine-tuning, Llama-3.1-8B<br>42.2 GiB on an 80 GB H100</sub></td>
-<td align="center" width="25%"><h2>166,838</h2><sub>tokens / s on one node<br>OLMoE-1B-7B LoRA<br>8× H100, real tokens only</sub></td>
-<td align="center" width="25%"><h2>0</h2><sub>model-specific code paths<br>8 architectures, dense and MoE,<br>one structural code path</sub></td>
-</tr>
-</table>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/stats-dark.svg">
+  <img alt="7.4× faster MoE full fine-tuning grouped GEMM vs. the model's own expert loop · Sarvam-30B; 64k tokens per GPU full fine-tuning, Llama-3.1-8B 42.2 GiB on an 80 GB H100; 166,838 tokens / s on one node OLMoE-1B-7B LoRA 8× H100, real tokens only; 0 model-specific code paths 8 architectures, dense and MoE, one structural code path" src="docs/assets/stats-light.svg" width="100%">
+</picture>
 
 <sub>Every number above is the median of a logged run on 8× NVIDIA H100 80GB — see <a href="docs/BENCHMARKS.md">docs/BENCHMARKS.md</a> for ranges, methodology and the exact configs.</sub>
 
 </div>
 
----
+<div align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/divider-dark.svg"><img src="docs/assets/divider-light.svg" alt="" width="100%"></picture></div>
 
 ## Overview
 
@@ -56,7 +46,12 @@ Bhaskera trains causal language models — supervised fine-tuning, LoRA / QLoRA 
 
 Bhaskera reads a loaded model's **structure** — decoder layers, expert containers, routers, attention entry points — and turns on a fast path only after **verifying it numerically** against the model's own forward pass. No code path checks a model name: Llama, Qwen, Gemma, OLMoE and remote-code MoE models such as Param2 and Sarvam all run through the same code, and a new architecture usually needs no changes.
 
-<p align="center"><img src="docs/assets/hero.svg" alt="Data → Train → Export → Serve, with trained weights flowing back into a running vLLM engine" width="100%"></p>
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.svg">
+  <img alt="Data → Train → Export → Serve, with trained weights flowing back into a running vLLM engine" src="docs/assets/hero-light.svg" width="100%">
+</picture>
+</p>
 
 ## What's new in 3.0
 
@@ -100,6 +95,8 @@ Packed conversations train as FlashAttention varlen rows with per-document `cu_s
 </td>
 </tr>
 </table>
+
+<div align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/divider-dark.svg"><img src="docs/assets/divider-light.svg" alt="" width="100%"></picture></div>
 
 ## Performance
 
@@ -196,6 +193,8 @@ LongAlign-10k, 32k packed, Llama-3.1-8B-Instruct full fine-tuning, FSDP2, NCCL o
 | Qwen3-8B | 47,644 tok/s | 44,811 tok/s (−6%) | 15.1 → 14.4 GiB | fused CE |
 | Qwen3-30B-A3B (MoE) | 37,475 tok/s | 31,665 tok/s (−16%) | 37.0 → 36.8 GiB | fused CE |
 
+<div align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/divider-dark.svg"><img src="docs/assets/divider-light.svg" alt="" width="100%"></picture></div>
+
 ## Installation
 
 Bhaskera runs on Linux with NVIDIA GPUs; CPU-only installs work for development and tests. No SLURM, Spack or module system is required.
@@ -267,7 +266,12 @@ data:
   pack_sequences: true
 ```
 
-<p align="center"><img src="docs/assets/packing.svg" alt="Padded batches waste compute on padding; Bhaskera packs whole conversations into rows and keeps them isolated" width="100%"></p>
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/packing-dark.svg">
+  <img alt="Padded batches waste compute on padding; Bhaskera packs whole conversations into rows and keeps them isolated" src="docs/assets/packing-light.svg" width="100%">
+</picture>
+</p>
 
 The log confirms `Packing: padding-free varlen flash-attention verified (mode=…)`. If a model cannot isolate packed documents, the run stops instead of silently training across them.
 
@@ -300,7 +304,12 @@ moe:
   aux_loss_weight: 0.01
 ```
 
-<p align="center"><img src="docs/assets/moe-dispatch.svg" alt="Tokens are sorted by their expert once and run as one grouped GEMM instead of a loop over experts" width="100%"></p>
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/moe-dispatch-dark.svg">
+  <img alt="Tokens are sorted by their expert once and run as one grouped GEMM instead of a loop over experts" src="docs/assets/moe-dispatch-light.svg" width="100%">
+</picture>
+</p>
 
 ### Convert checkpoints to Hugging Face format and serve
 
@@ -338,6 +347,8 @@ This is the weight path the upcoming RL trainer builds on; `make_vllm_weight_sou
 
 More in the [user guide](docs/GUIDE.md): continual pre-training, QLoRA, optimizers, evaluation, multi-node and SLURM.
 
+<div align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/divider-dark.svg"><img src="docs/assets/divider-light.svg" alt="" width="100%"></picture></div>
+
 ## Supported models
 
 Any causal LM that loads with `AutoModelForCausalLM` — from the Hub or a local path, including `trust_remote_code` models — is handled structurally. Validated in this release:
@@ -369,6 +380,8 @@ Any causal LM that loads with `AutoModelForCausalLM` — from the Hub or a local
 | **Observability** | ✅ loss, grad-norm, real-token tok/s, padding, peak memory · ✅ Ray Train metrics · ✅ MLflow · ☑️ W&B, Ray Dashboard / Prometheus, NVML telemetry |
 
 </details>
+
+<div align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/divider-dark.svg"><img src="docs/assets/divider-light.svg" alt="" width="100%"></picture></div>
 
 ## Documentation
 
