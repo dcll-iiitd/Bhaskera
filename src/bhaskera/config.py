@@ -136,6 +136,21 @@ class DataConfig:
 
 
 @dataclass
+class RerankerConfig:
+    """Settings used only when ``task: reranker`` (cross-encoder training)."""
+    loss: str = "listwise"            # listwise | pairwise | pointwise
+    group_size: int = 8               # 1 positive + (group_size-1) negatives per query
+    max_length: int = 512             # max tokens of a (query, passage) pair
+    temperature: float = 1.0          # divides scores before the listwise softmax
+    positive_threshold: float = 0.5   # (query, passage, label) rows: label > this is positive
+    eval_ks: list[int] = field(default_factory=lambda: [1, 10])
+    eval_max_queries: int = 1000      # cap on validation queries scored per evaluation
+    eval_max_candidates: int = 100    # cap on candidates scored per validation query
+    eval_batch_size: int = 64         # (query, passage) pairs per forward pass at eval
+    eval_at_end: bool = True          # always evaluate when the run finishes
+
+
+@dataclass
 class FSDPConfig:
     sharding_strategy: str = "FULL_SHARD"
     transformer_layer_cls: list[str] = field(default_factory=list)
@@ -177,7 +192,8 @@ class TrainingConfig:
     deterministic: bool = False
     resume_samples: int = 0
     resume_tokens: int = 0
-    
+    resume_epoch: int = 0                     # reranker: dataset pass to continue (shuffle seed)
+
     grad_clip: Optional[float] = 1.0          # Phase 1: used by no_sync loop
     max_grad_skip_steps: int = 100
     distributed: DistributedConfig = field(default_factory=DistributedConfig)
@@ -231,8 +247,13 @@ class MonitoringConfig:
 # Root config
 # ---------------------------------------------------------------------------
 
+TASKS = ("causal_lm", "reranker")
+
+
 @dataclass
 class Config:
+    task: str                     = "causal_lm"   # causal_lm | reranker
+    reranker: RerankerConfig      = field(default_factory=RerankerConfig)
     model: ModelConfig            = field(default_factory=ModelConfig)
     data: DataConfig              = field(default_factory=DataConfig)
     lora: LoraConfig              = field(default_factory=LoraConfig)
@@ -292,8 +313,26 @@ def _dict_to_config(raw: dict) -> Config:
     metrics_raw = _get(raw, "monitoring", "metrics",    default={}) or {}
     
     plugins_raw = _get(raw, "plugins", default={}) or {}
+    rr_raw      = _get(raw, "reranker", default={}) or {}
+
+    task = str(raw.get("task", "causal_lm")).lower()
+    if task not in TASKS:
+        raise ValueError(f"Unknown task '{task}'. Expected one of {TASKS}.")
 
     return Config(
+        task=task,
+        reranker=RerankerConfig(
+            loss=str(rr_raw.get("loss", "listwise")).lower(),
+            group_size=int(rr_raw.get("group_size", 8)),
+            max_length=int(rr_raw.get("max_length", 512)),
+            temperature=float(rr_raw.get("temperature", 1.0)),
+            positive_threshold=float(rr_raw.get("positive_threshold", 0.5)),
+            eval_ks=[int(k) for k in rr_raw.get("eval_ks", [1, 10])],
+            eval_max_queries=int(rr_raw.get("eval_max_queries", 1000)),
+            eval_max_candidates=int(rr_raw.get("eval_max_candidates", 100)),
+            eval_batch_size=int(rr_raw.get("eval_batch_size", 64)),
+            eval_at_end=bool(rr_raw.get("eval_at_end", True)),
+        ),
         plugins=PluginsConfig(
             optimizers=list(plugins_raw.get("optimizers", []))
         ),
@@ -362,6 +401,7 @@ def _dict_to_config(raw: dict) -> Config:
             deterministic=bool(train_raw.get("deterministic", False)),
             resume_samples=int(train_raw.get("resume_samples", 0)),
             resume_tokens=int(train_raw.get("resume_tokens", 0)),
+            resume_epoch=int(train_raw.get("resume_epoch", 0)),
             grad_clip=train_raw.get("grad_clip", 1.0),
             max_grad_skip_steps=int(train_raw.get("max_grad_skip_steps", 100)),
             optimizer=OptimizerConfig(

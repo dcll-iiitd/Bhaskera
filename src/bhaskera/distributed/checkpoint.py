@@ -41,6 +41,25 @@ _TORCH_VER = tuple(int(x) for x in torch.__version__.split(".")[:2] if x.isdigit
 
 _STEP_RE = re.compile(r"step_(\d+)$")
 
+_ADAPTER_NAME_RE = re.compile(r"(lora_[AB])\.[^.]+\.(weight)")
+_MODULES_TO_SAVE_RE = re.compile(r"\.modules_to_save\.[^.]+")
+
+
+def normalize_adapter_key(name: str) -> str:
+    """
+    Canonical on-disk name for a trainable PEFT parameter.
+
+    Strips the DDP ``module.`` prefix, the LoRA adapter name
+    (``lora_A.default.weight`` -> ``lora_A.weight``) and the PEFT
+    ``modules_to_save.<adapter>`` wrapper (``classifier.modules_to_save.default.weight``
+    -> ``classifier.weight``).  Used both when writing adapter_model.safetensors
+    and when loading federated weights back, so the two always agree.
+    """
+    if name.startswith("module."):
+        name = name[len("module."):]
+    name = _ADAPTER_NAME_RE.sub(r"\1.\2", name)
+    return _MODULES_TO_SAVE_RE.sub("", name)
+
 
 # ---------------------------------------------------------------------------
 # DCP compatibility shim (fix #12)
@@ -112,6 +131,7 @@ def save_checkpoint(
     rank: int = 0,
     keep_last_n: int = 3,
     cursor_meta: dict | None = None,
+    save_trainable_head: bool = False,
 ) -> None:
     """
     Save a sharded checkpoint atomically.
@@ -135,6 +155,10 @@ def save_checkpoint(
         extra:       Optional metadata dict merged into meta.json.
         rank:        Global rank of this worker.
         keep_last_n: Number of completed checkpoints to retain.
+        save_trainable_head: Also write trainable non-LoRA parameters (e.g. the
+                     re-ranker's classification head, kept trainable through
+                     PEFT ``modules_to_save``) into adapter_model.safetensors.
+                     Only meaningful when LoRA is enabled.
     """
     tmp_path = path + ".tmp"
 
@@ -190,6 +214,10 @@ def save_checkpoint(
                     # PEFT's get_peft_model_state_dict strips the adapter name
                     clean_k = _re.sub(r'(lora_[AB])\.[^.]+\.(weight)', r'\1.\2', clean_k)
                     lora_sd[clean_k] = param.data.detach().cpu().float().contiguous()
+                elif save_trainable_head and param.requires_grad:
+                    lora_sd[normalize_adapter_key(name)] = (
+                        param.data.detach().cpu().float().contiguous()
+                    )
             if lora_sd:
                 save_file(lora_sd, os.path.join(path, "adapter_model.safetensors"))
                 logger.info(f"Saved {len(lora_sd)} LoRA tensors to adapter_model.safetensors")

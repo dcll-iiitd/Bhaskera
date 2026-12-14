@@ -47,6 +47,18 @@ def worker_fn(cfg_dict: dict) -> None:
 
     logger.info(f"[rank {rank}/{world_size}] GPU {local_rank} ready")
 
+    if cfg.task == "reranker":
+        # Re-rankers read their own JSONL files (no Ray Data shards, no FSDP).
+        from bhaskera.reranker.model import build_reranker
+        from bhaskera.reranker.trainer import train_reranker
+
+        model, tokenizer = build_reranker(cfg, device)
+        train_reranker(
+            cfg=cfg, model=model, tokenizer=tokenizer, rank=rank, local_rank=local_rank,
+            world_size=world_size, tracker=build_logger(cfg, rank=rank, world_size=world_size),
+        )
+        return
+
     dataset = ray.train.get_dataset_shard("train")
     
     val_dataset = None

@@ -47,6 +47,8 @@ def main() -> None:
         cfg.training.resume_samples = args.resume_samples
     if args.resume_tokens:
         cfg.training.resume_tokens = args.resume_tokens
+    if args.resume_epoch:
+        cfg.training.resume_epoch = args.resume_epoch
 
     monitoring = setup_monitoring(cfg)
 
@@ -57,10 +59,17 @@ def main() -> None:
     num_workers = args.num_workers or _count_gpus()
     logger.info(f"Launching with {num_workers} GPU worker(s)")
 
-    ray_dataset = build_ray_dataset(cfg, world_size=num_workers)
-
-    datasets_dict = {"train": ray_dataset}
-    if getattr(cfg, "evaluation", None) and cfg.evaluation.enabled:
+    datasets_dict = {}
+    if cfg.task == "reranker":
+        # Workers read the JSONL files directly; validate the setup up front.
+        if cfg.training.distributed.strategy.lower() != "ddp":
+            logger.warning("task=reranker trains with DDP; ignoring training.distributed.strategy="
+                           f"{cfg.training.distributed.strategy!r}")
+        if not (cfg.data.train_path or cfg.data.path):
+            raise SystemExit("task=reranker needs data.train_path (JSONL file, directory or glob)")
+    else:
+        datasets_dict["train"] = build_ray_dataset(cfg, world_size=num_workers)
+    if cfg.task != "reranker" and getattr(cfg, "evaluation", None) and cfg.evaluation.enabled:
         if getattr(cfg.data, "val_tokenized_path", None):
             try:
                 from bhaskera.data.datasets.local_chat import build_val_ray_dataset
@@ -152,6 +161,7 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--dashboard-port", type=int, default=None, help="Ray Dashboard port")
     p.add_argument("--resume-samples", type=int, default=0,    help="Samples consumed so far")
     p.add_argument("--resume-tokens",  type=int, default=0,    help="Tokens consumed so far")
+    p.add_argument("--resume-epoch",   type=int, default=0,    help="Dataset pass to continue (reranker)")
     return p.parse_args()
 
 

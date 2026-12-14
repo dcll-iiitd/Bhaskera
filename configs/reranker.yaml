@@ -1,0 +1,72 @@
+# configs/reranker.yaml
+#
+# Cross-encoder re-ranker training (task: reranker).
+#
+#   python scripts/make_reranker_sample.py --out dataset/reranker_sample   # smoke-test data
+#   bhaskera-train --config configs/reranker.yaml --num-workers 1
+#
+# Data (data.train_path / val_path: file, directory or glob; .jsonl/.json/.parquet).
+# Either row layout works, even mixed in one file:
+#   {"query": "...", "positives": ["..."], "negatives": ["..."]}
+#   {"query": "...", "passage": "...", "label": 1}
+# There is no tokenisation step: pairs are tokenised on the fly.
+
+task: reranker
+
+model:
+  name: "cross-encoder/ms-marco-MiniLM-L-6-v2"   # any AutoModelForSequenceClassification
+  dtype: "bfloat16"                              # base dtype when lora.enabled; full FT uses fp32
+  trust_remote_code: false
+
+data:
+  train_path: "dataset/reranker_sample/train.jsonl"
+  val_path:   "dataset/reranker_sample/val.jsonl"
+
+reranker:
+  loss: listwise            # listwise | pairwise | pointwise
+  group_size: 8             # 1 positive + 7 negatives per query (hard negatives first, then random)
+  max_length: 256           # tokens per (query, passage) pair
+  temperature: 1.0
+  positive_threshold: 0.5   # pointwise rows: label > threshold is positive
+  eval_ks: [1, 10]          # reports mrr@k, ndcg@k, recall@k
+  eval_max_queries: 1000
+
+lora:
+  enabled: true             # false = full fine-tuning
+  r: 16
+  alpha: 32
+  dropout: 0.05
+  target_modules: ["auto"]  # every Linear layer except the classifier head
+  # the classification head is always trained and exported with the LoRA weights
+
+training:
+  batch_size: 4             # queries per GPU per micro-step (x group_size pairs)
+  grad_accum: 2
+  lr: 2.0e-4                # ~2e-5 for full fine-tuning
+  weight_decay: 0.01
+  num_epochs: 2
+  max_steps: 1000
+  warmup_steps: 10
+  grad_clip: 1.0
+  seed: 42
+  distributed:
+    strategy: "ddp"         # re-rankers always train with DDP
+
+evaluation:
+  enabled: true             # periodic validation (a final eval always runs if val_path is set)
+  validation:
+    every_n_steps: 100
+    every_n_epochs: 1
+
+checkpoint:
+  enabled: true
+  save_dir: "./checkpoints/reranker"
+  save_interval: 1
+  keep_last_n: 2
+
+logging:
+  tracker: null
+  run_name: "reranker"
+
+monitoring:
+  dashboard: false
