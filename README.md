@@ -173,6 +173,22 @@ LongAlign-10k, packed, FSDP2, 1 node × 8 H100.
 | Sarvam-30B (MoE) | full | 32,768 | 51,881 | 6,485 | 56.8 GiB |
 | Sarvam-30B (MoE) | LoRA | 65,536 | 41,597 | 5,200 | 46.3 GiB |
 
+### Hybrid Mamba / latent-MoE: EKA-1
+
+[soketlabs/EKA-1](https://huggingface.co/soketlabs/EKA-1): 26.3B total / ~3.6B active parameters, 52 layers of Mamba-2, latent MoE (128 routed experts, top-6, plus 2 shared) and MLA attention, shipped as remote code. No code path names the model; it runs through the generic paths (grouped-GEMM latent experts verified per block, inference-only routers adapted for training, RoPE buffers rebuilt from the model's own constructor). 1 node × H100, FSDP2 `FULL_SHARD` unless noted.
+
+| Fine-tuning | GPUs | Context | tok/s | tok/s per GPU | Padding | Peak memory / GPU |
+|---|---:|---:|---:|---:|---:|---:|
+| LoRA r=16, DDP | 7 | 2,048 | 19,910 | 2,844 | 40% | 61.6 GiB |
+| LoRA r=16 | 8 | 2,048 | 10,872 | 1,359 | 38% | 13.3 GiB |
+| LoRA r=16, `SHARD_GRAD_OP` | 8 | 2,048 | 10,934 | 1,367 | 38% | 56.0 GiB |
+| full | 8 | 2,048 | 8,140 | 1,018 | 40% | 34.3 GiB |
+| LoRA r=16, continual pre-training | 7 | 8,192 | 50,941 | 7,277 | 0% | 16.8 GiB |
+| LoRA r=16, continual pre-training | 7 | 32,768 | 57,441 | 8,206 | 0% | 26.3 GiB |
+| LoRA r=16, continual pre-training | 8 | 65,536 | 51,448 | 6,431 | 0% | 39.4 GiB |
+
+SFT: UltraChat 200k (first 2,000 conversations), batch 1 × accumulation 4 per GPU. Mamba layers carry state from token to token, so packed documents cannot be isolated: Bhaskera refuses `pack_sequences` for this model, and SFT rows are padded (padding is excluded from tok/s). Continual pre-training joins the same text into full chunks with no padding, which is why it runs 5–7× faster per GPU. With LoRA the bf16 base fits on every GPU, so DDP avoids FSDP's per-layer all-gathers and is 2.1× faster per GPU, at 4.6× the memory. Per-step loss under every FSDP2 variant and resume results are in [docs/RELEASE_VALIDATION.md](docs/RELEASE_VALIDATION.md).
+
 ### Multi-node
 
 LongAlign-10k, 32k packed, Llama-3.1-8B-Instruct full fine-tuning, FSDP2, NCCL over AWS EFA (RDMA).

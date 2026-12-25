@@ -15,6 +15,7 @@ The exact configs behind [docs/BENCHMARKS.md](../../docs/BENCHMARKS.md). Paths a
 | `*_native` | `moe.expert_backend: native` baseline for the MoE speed-up |
 | `*_liger` | `model.use_liger_kernel: true` counterpart of the same run (the Liger comparison) |
 | `train_long_param2_* / train_long_sarvam30b_*` | grouped GEMM vs. native at 32k (Param2, Sarvam) and 64k (Sarvam, LoRA) |
+| `tok_eka1` / `tokcpt_eka1` / `train_eka1_*` / `train_cpt_eka1_*` | EKA-1 (hybrid Mamba / latent MoE): 2,000 UltraChat 200k conversations, unpacked SFT and CPT; data recipe below |
 | `train_multinode_*` | the 2-node run (start Ray on each node, then `RAY_ADDRESS=<head>:<port> bhaskera-train ...`) |
 
 ```bash
@@ -36,3 +37,18 @@ rows = [{"text": r["text"]} for r in ds.take(60_000)]
 Dataset.from_list(rows).to_parquet("data/raw/fineweb-edu-60k/part0.parquet")
 ```
 
+The EKA-1 configs read the first 2,000 conversations of UltraChat 200k (`train_sft`) from `data/raw/eka1-ultrachat-2k/` (EKA-1 also needs `bash setup.sh --ssm`). Recreate them with:
+
+```python
+import json, os
+from datasets import load_dataset
+
+os.makedirs("data/raw/eka1-ultrachat-2k", exist_ok=True)
+ds = load_dataset("HuggingFaceH4/ultrachat_200k", split="train_sft", streaming=True)
+with open("data/raw/eka1-ultrachat-2k/train.jsonl", "w") as sft, \
+     open("data/raw/eka1-ultrachat-2k/cpt.jsonl", "w") as cpt:
+    for r in ds.take(2_000):
+        msgs = [{"role": m["role"], "content": m["content"]} for m in r["messages"]]
+        sft.write(json.dumps({"messages": msgs}) + "\n")
+        cpt.write(json.dumps({"text": "\n\n".join(m["content"] for m in msgs)}) + "\n")
+```

@@ -1,0 +1,12 @@
+# EKA-1 CPT data: the same 2,000 conversations as plain text, joined into full chunks.
+# Measured at seq_len 8192, 32768 and 65536: set the same value here and in train_cpt_eka1_lora.yaml.
+model:
+  name: "soketlabs/EKA-1"
+  trust_remote_code: true
+  attn_impl: "flash_attention_2"
+data:
+  name: "local_cpt"
+  is_cpt: true
+  path: "data/raw/eka1-ultrachat-2k/cpt.jsonl"
+  seq_len: 32768
+  cache_dir: "data/cache"

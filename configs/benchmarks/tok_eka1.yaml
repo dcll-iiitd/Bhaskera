@@ -1,0 +1,11 @@
+# EKA-1 SFT data: first 2,000 UltraChat 200k conversations, one per row (Mamba layers cannot pack).
+model:
+  name: "soketlabs/EKA-1"
+  trust_remote_code: true
+  attn_impl: "flash_attention_2"
+data:
+  name: "local"
+  format: "chatml"
+  train_path: "data/raw/eka1-ultrachat-2k/train.jsonl"
+  seq_len: 2048
+  cache_dir: "data/cache"

@@ -577,7 +577,19 @@ The complete measured data, methodology and reproduction configurations are in `
 | Param2-17B-A2.4B | full FT | 32,768 | 34,283 | 78,455 | 2.3× |
 | Qwen3-30B-A3B | full FT | 2,048 | 2,777 | 37,475 | 13.5× |
 
-**B.3 Hybrid model (EKA-1, LoRA, FSDP2 `FULL_SHARD`, 2k context):** 10.8k tok/s at 13.3 GiB per GPU; DDP 23.0k tok/s at 61.6 GiB; continual pre-training at 32k context 54.5k tok/s on 7 GPUs at 26.3 GiB.
+**B.3 Hybrid model (EKA-1, LoRA r = 16 unless stated; median tok/s after 5 warm-up steps)**
+
+| Set-up | GPUs | Context | tok/s | Padding | Memory / GPU |
+|---|---:|---:|---:|---:|---:|
+| LoRA, DDP | 7 | 2,048 | 19,910 | 40 % | 61.6 GiB |
+| LoRA, FSDP2 `FULL_SHARD` | 8 | 2,048 | 10,872 | 38 % | 13.3 GiB |
+| LoRA, FSDP2 `SHARD_GRAD_OP` | 8 | 2,048 | 10,934 | 38 % | 56.0 GiB |
+| full FT, FSDP2 | 8 | 2,048 | 8,140 | 40 % | 34.3 GiB |
+| LoRA CPT, FSDP2 | 7 | 8,192 | 50,941 | 0 % | 16.8 GiB |
+| LoRA CPT, FSDP2 | 7 | 32,768 | 57,441 | 0 % | 26.3 GiB |
+| LoRA CPT, FSDP2 | 8 | 65,536 | 51,448 | 0 % | 39.4 GiB |
+
+SFT rows cannot be packed (state-space layers; 7.7.3), hence the padding share.
 
 ## Annex C (informative) — FSDP2 variant verification data
 

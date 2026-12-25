@@ -1,0 +1,31 @@
+# EKA-1 LoRA r=16, FSDP2 SHARD_GRAD_OP, 2,048 tokens (8 GPUs).
+model:
+  name: "soketlabs/EKA-1"
+  trust_remote_code: true
+  attn_impl: "flash_attention_2"
+data:
+  name: "local"
+  format: "chatml"
+  train_path: "data/raw/eka1-ultrachat-2k/train.jsonl"
+  seq_len: 2048
+  cache_dir: "data/cache"
+  tokenized_path: "data/cache/<path printed by bhaskera-tokenize --config configs/benchmarks/tok_eka1.yaml>"
+lora:
+  enabled: true
+  r: 16
+  alpha: 32
+training:
+  batch_size: 1
+  grad_accum: 4
+  lr: 2.0e-4
+  max_steps: 15
+  warmup_steps: 5
+  distributed:
+    strategy: "fsdp"
+    fsdp:
+      sharding_strategy: "SHARD_GRAD_OP"
+checkpoint:
+  enabled: false
+logging:
+  tracker: "ray"
+  run_name: "eka1_lora_sgo"

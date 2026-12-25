@@ -92,6 +92,24 @@ Packed 2k, full fine-tuning, otherwise identical runs; `model.use_liger_kernel` 
 
 Bhaskera's fused linear + CE head already removes the `[tokens × vocab]` logits for Llama and the Qwen models, and there Liger's extra kernels cost throughput. Gemma-2 soft-caps its logits, which that head does not support; Liger's Gemma-2 path fuses the soft-capped loss and saves 27 GiB per GPU. Hence the default `use_liger_kernel: auto` — Liger only where the fused head is unavailable. Where the two runs saw the same batches (Qwen3-8B, Qwen3-30B-A3B) the losses match step by step to BF16 rounding, and the MoE auxiliary loss agrees to four digits.
 
+### Hybrid Mamba / latent MoE (EKA-1)
+
+`soketlabs/EKA-1`: Mamba-2, latent-MoE and MLA layers, remote code; `mamba-ssm` 2.3.2.post1 and `causal-conv1d` 1.7.0 (`setup.sh --ssm`). Data: the first 2,000 UltraChat 200k conversations, one per row (2,048 tokens) for SFT, or joined as plain text into full chunks for CPT (recipe in [`configs/benchmarks/README.md`](../configs/benchmarks/README.md)). Micro-batch 1. SFT: accumulation 4; CPT: none. LoRA r = 16 (lr 2e-4 SFT, 1e-4 CPT); full fine-tuning lr 1e-5. Configs: `train_eka1_*`, `train_cpt_eka1_lora.yaml`.
+
+Packed rows are refused for this model: its Mamba layers carry state across documents, so the isolation probe fails. SFT rows are therefore padded; padding is excluded from tok/s, and the median padding share is shown.
+
+| Setup | GPUs | Context | tok/s (median) | range | tok/s per GPU | Padding | Peak memory / GPU |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| LoRA, DDP | 7 | 2,048 | 19,910 | 10,500 – 22,851 | 2,844 | 40% | 61.6 GiB |
+| LoRA, FSDP2 `FULL_SHARD` | 8 | 2,048 | 10,872 | 6,645 – 12,547 | 1,359 | 38% | 13.3 GiB |
+| LoRA, FSDP2 `SHARD_GRAD_OP` | 8 | 2,048 | 10,934 | 6,691 – 12,921 | 1,367 | 38% | 56.0 GiB |
+| full, FSDP2 `FULL_SHARD` ¹ | 8 | 2,048 | 8,140 | 5,123 – 9,405 | 1,018 | 40% | 34.3 GiB |
+| LoRA CPT, FSDP2 | 7 | 8,192 | 50,941 | 31,128 – 51,539 | 7,277 | 0% | 16.8 GiB |
+| LoRA CPT, FSDP2 | 7 | 32,768 | 57,441 | 41,466 – 57,630 | 8,206 | 0% | 26.3 GiB |
+| LoRA CPT, FSDP2 | 8 | 65,536 | 51,448 | 43,571 – 51,741 | 6,431 | 0% | 39.4 GiB |
+
+<sub>¹ 40 steps with validation and a checkpoint every 20 steps (the run that was also exported and reloaded). The other rows: 15 steps (8k CPT: 30), nothing else on the GPUs used. Some rows ran on 7 GPUs (one GPU of the node was not available); compare per-GPU throughput. Runs from 2026-12-24, before the seeding fix in `CHANGELOG.md`; it changes which random LoRA initialisation is used, not the computation.</sub>
+
 ### Multi-node (2 nodes, NCCL over AWS EFA)
 
 Llama-3.1-8B-Instruct, full fine-tuning, LongAlign-10k packed at 32,768 tokens, FSDP2 `FULL_SHARD` over all ranks, micro-batch 1. Ray cluster started by hand (`ray start` on each node, `RAY_ADDRESS` for `bhaskera-train`); NCCL used the aws-ofi-nccl plugin over EFA with RDMA (`efa-direct`, 32 NICs). Config: [`configs/benchmarks/train_multinode_llama31_8b_full_32k.yaml`](../configs/benchmarks/train_multinode_llama31_8b_full_32k.yaml).
@@ -175,6 +193,7 @@ MFU is deliberately not reported: it depends on a FLOP-counting convention (caus
 | Param2-17B-A2.4B-Thinking | MoE, remote code, per-expert modules | 17.15 B | 2.55 B | 64, top-6, 2 shared | 21 | 2048 | 32,768 |
 | Qwen3-30B-A3B | MoE, stacked experts | 30.53 B | 3.04 B | 128, top-8 | 48 | 4096 | 40,960 |
 | Sarvam-30B | MoE, remote code, per-expert modules, fp32 sigmoid router | 32.15 B | 3.45 B | 128, top-6, 1 shared | 19 | 4096 | 131,072 |
+| EKA-1 | hybrid: Mamba-2, latent MoE, MLA; remote code | 26.3 B | ~3.6 B | 128, top-6, 2 shared | 52 | — | — |
 
 ### Datasets
 
@@ -185,8 +204,8 @@ MFU is deliberately not reported: it depends on a FLOP-counting convention (caus
 ### Status of these numbers
 
 - **Measured, single run per configuration.** Each row is one logged run of the released code on the stated hardware. Medians and min–max ranges are taken over that run's steps after the first 5 (warm-up and startup excluded); they show step-to-step variation, not run-to-run variation. Repeated runs of the grouped-GEMM Sarvam configurations on different days agreed within 1–2%.
-- **Global batch.** Every row uses 8 GPUs; one optimizer step processes 8 × micro-batch rows (no gradient accumulation), i.e. 32 rows of 2,048 tokens at 2k and 8 rows at 32k / 64k (the 2-node row: 12).
-- **Exact inputs.** Model revisions (Hugging Face commit): Llama-3.1-8B-Instruct `0e9e39f2`, Qwen3-8B `b968826d`, Gemma-2-9B-it `11c9b309`, OLMoE-1B-7B-0924 `6d84c485`, Qwen1.5-MoE-A2.7B `1a758c50`, Param2-17B-A2.4B-Thinking `a4961823`, Sarvam-30B `2784c524`, Qwen3-30B-A3B `ad44e777`. Datasets: UltraChat 200k `8049631c`, FineWeb-Edu `87f09149` (first 60,000 documents of `sample-10BT`), LongAlign-10k `long.jsonl` from the dataset repository.
+- **Global batch.** Every row uses 8 GPUs (EKA-1: 7 or 8, as stated); one optimizer step processes 8 × micro-batch rows (no gradient accumulation), i.e. 32 rows of 2,048 tokens at 2k and 8 rows at 32k / 64k (the 2-node row: 12).
+- **Exact inputs.** Model revisions (Hugging Face commit): Llama-3.1-8B-Instruct `0e9e39f2`, Qwen3-8B `b968826d`, Gemma-2-9B-it `11c9b309`, OLMoE-1B-7B-0924 `6d84c485`, Qwen1.5-MoE-A2.7B `1a758c50`, Param2-17B-A2.4B-Thinking `a4961823`, Sarvam-30B `2784c524`, Qwen3-30B-A3B `ad44e777`, EKA-1 `f343b6eb`. Datasets: UltraChat 200k `8049631c`, FineWeb-Edu `87f09149` (first 60,000 documents of `sample-10BT`), LongAlign-10k `long.jsonl` from the dataset repository.
 - **Not independently reproduced.** These are the maintainers' measurements; run the configs below on the same GPU type to check them.
 
 ### Reproducing
