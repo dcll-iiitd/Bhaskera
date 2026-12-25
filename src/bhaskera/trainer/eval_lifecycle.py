@@ -225,6 +225,26 @@ def _rank() -> int:
     if dist.is_available() and dist.is_initialized():
         return dist.get_rank()
     return 0
+def train_iter_kwargs(cfg, rank: int, device) -> dict:
+    """
+    The one definition of the training iterator's ``iter_torch_batches``
+    kwargs, used by the loop and by the post-evaluation rebuild: any
+    difference (seed, buffer size, drop_last) makes the rebuilt iterator skip
+    rows other than the ones already trained on.
+    """
+    t, d = cfg.training, cfg.data
+    return dict(
+        batch_size=t.batch_size,
+        local_shuffle_buffer_size=max(t.batch_size * d.local_shuffle_buffer_multiplier, 1000),
+        local_shuffle_seed=t.seed + rank,
+        prefetch_batches=d.prefetch_batches,
+        drop_last=True,
+        dtypes={c: torch.long for c in
+                ("input_ids", "attention_mask", "labels", "position_ids", "seq_idx")},
+        device=device,
+    )
+
+
 def _skip_torch_batches(shard_iterator, n_samples, **iter_kwargs):
     it = iter(shard_iterator.iter_torch_batches(**iter_kwargs))
     consumed = 0
@@ -419,8 +439,15 @@ class EvaluationLifecycle:
         ray_dataset_shard,
         rank: int,
         offload_optimizer: bool = True,
+        iter_kwargs: Optional[dict] = None,
     ) -> None:
         self._model = model
+        # The training loop's own iter_torch_batches kwargs. The rebuilt
+        # iterator must use exactly these (same shuffle seed and buffer,
+        # drop_last, device): with any difference, skipping the consumed
+        # rows skips *different* rows and part of the epoch is seen twice
+        # while another part is never seen.
+        self._iter_kwargs = iter_kwargs
         self._state = pipeline_state
         self._device = device
         self._cfg = cfg
@@ -595,13 +622,14 @@ class EvaluationLifecycle:
             batch_size=8, that is ~500 MiB per prefetch slot, or ~2 GiB
             total. Destroying and rebuilding is strictly cheaper.
 
-        Determinism guarantee:
-            Ray Data's ``local_shuffle_buffer`` uses a seeded RNG keyed on
-            ``(dataset_seed, shard_id, epoch)``. As long as we rebuild the
-            dataset with the same seed (stored in cfg.training.seed) and
-            epoch, the shuffle order for the un-consumed portion is identical
-            to what it would have been if training had continued uninterrupted.
-            The skipped rows are not re-shuffled into the consumed window.
+        Determinism:
+            The rebuilt iterator replays the shard with the training loop's
+            exact kwargs (``iter_kwargs``: shuffle seed, buffer size,
+            drop_last), so the first ``samples_consumed`` rows it yields are
+            the rows already trained on and the rest continue the epoch as if
+            evaluation had not happened. (An earlier version rebuilt with an
+            unseeded, differently sized shuffle buffer: every evaluation then
+            repeated some rows of the epoch and dropped others.)
         """
         cursor = self._state.cursor
         cfg = self._cfg
@@ -615,28 +643,8 @@ class EvaluationLifecycle:
                 f"global_step={cursor.global_step})"
             )
 
-        data_cfg = cfg.data
-        iter_kwargs = dict(
-            batch_size=cfg.training.batch_size,
-            prefetch_batches=getattr(data_cfg, "prefetch_batches", 2),
-            local_shuffle_buffer_size=(
-                cfg.training.batch_size
-                * getattr(data_cfg, "local_shuffle_buffer_multiplier", 10)
-            ),
-            # Kept in sync with the training iterator's dtypes dict
-            # (trainer/loop.py) -- position_ids/seq_idx are needed
-            # whenever packing is on, and Ray still hands back those
-            # columns without this dict (one tensor per dataset column
-            # regardless), but they won't get the explicit torch.long
-            # cast without being listed here.
-            dtypes={
-                "input_ids": torch.long,
-                "attention_mask": torch.long,
-                "labels": torch.long,
-                "position_ids": torch.long,
-                "seq_idx": torch.long,
-            },
-        )
+        iter_kwargs = (dict(self._iter_kwargs) if self._iter_kwargs is not None
+                       else train_iter_kwargs(cfg, self._rank, self._device))
 
         # DataIterator has no .skip() — it is already a per-worker split,
         # not a lazily-composable Dataset. Fast-forward by draining batches.

@@ -25,17 +25,13 @@ dependencies = [
     "ray[train,data,default]>=2.10",
     "peft>=0.18",
     "pyyaml>=6.0",
-    "requests>=2.31",
     "accelerate>=0.20",
     "datasets>=2.0",
     "numpy>=1.24",
-    "pandas>=2.0",
-    "tensorboardx>=2.6",
     "safetensors>=0.4",
     "tqdm>=4.60",
     "psutil>=5.9",
     "packaging>=23.0",
-    "omegaconf>=2.3.0",
     # NVML bindings for cheap, sub-millisecond GPU telemetry
     "nvidia-ml-py>=12.535",
     # Triton-fused RMSNorm / RoPE / SwiGLU / CrossEntropy kernels.
@@ -70,3 +66,9 @@ where = ["src"]
 
 [tool.ruff]
 line-length = 100
+
+[tool.ruff.lint]
+# pyflakes, syntax errors, mutable / call defaults, pylint errors, and the
+# security rules that matter for a training framework: exec / eval, unsafe
+# YAML and pickle loading, shell injection.
+select = ["F", "E9", "B006", "B008", "PLE", "S102", "S301", "S307", "S506", "S602", "S605"]

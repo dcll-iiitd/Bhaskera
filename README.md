@@ -61,6 +61,8 @@ Bhaskera reads a loaded model's **structure** — decoder layers, expert contain
 - **vLLM-first inference** with an HF fallback, and **weight sync into a running vLLM engine** — the groundwork for RL fine-tuning.
 - **Checkpoint export** to Hugging Face format (merged model, LoRA adapter, or both) and a one-command installer for workstations, cloud VMs, Ray clusters and SLURM.
 
+**Since 3.0 (unreleased):** every FSDP2 variant (`SHARD_GRAD_OP`, hybrid sharding, CPU offload) validated against `FULL_SHARD` on four models; hybrid state-space / latent-MoE models (EKA-1: Mamba-2 + latent MoE + MLA); graceful stop with exact resume (SIGTERM / SIGUSR1 / `STOP` file, exit code 75 for requeue); loading-time checks that refuse non-finite or untrainable weights; and fixes for resume, DDP with unused parameters, the post-evaluation data order and per-rank weight initialisation under FSDP.
+
 Everything, including breaking changes and the bugs fixed on the way, is in the [changelog](CHANGELOG.md).
 
 ## Key features
@@ -363,6 +365,7 @@ Any causal LM that loads with `AutoModelForCausalLM` — from the Hub or a local
 | [Qwen3-30B-A3B](https://huggingface.co/Qwen/Qwen3-30B-A3B) | MoE | 30.5 B | 128, top-8 | transformers 5 grouped experts | train |
 | [Param2-17B-A2.4B](https://huggingface.co/bharatgenai/Param2-17B-A2.4B-Thinking) | MoE, remote code | 17.2 B | 64, top-6, 2 shared | Bhaskera grouped GEMM | train · resume · export · serve |
 | [Sarvam-30B](https://huggingface.co/sarvamai/sarvam-30b) | MoE, remote code, fp32 router | 32.2 B | 128, top-6, 1 shared | Bhaskera grouped GEMM | train · resume · export · serve |
+| [EKA-1](https://huggingface.co/soketlabs/EKA-1) *(unreleased)* | hybrid Mamba-2 / latent MoE / MLA, remote code | 26.3 B | 128, top-6, 2 shared | Bhaskera grouped GEMM (latent) | train (LoRA, full) · resume · graceful stop · export · reload |
 
 <details>
 <summary><b>Feature matrix</b> — ✅ validated on GPUs in this release · ☑️ supported, not re-validated in this release · 🧪 experimental · 🔜 planned</summary>
@@ -370,11 +373,11 @@ Any causal LM that loads with `AutoModelForCausalLM` — from the Hub or a local
 | Area | |
 |---|---|
 | **Training modes** | ✅ Full fine-tuning · ✅ LoRA (MoE-aware targets, frozen routers) · ✅ SFT with assistant-only labels from the chat template · ✅ Packed long-context SFT · ✅ Continual pre-training · ✅ QLoRA (NF4, DDP) |
-| **Parallelism** | ✅ FSDP2 `FULL_SHARD` · ☑️ FSDP2 `SHARD_GRAD_OP` · ✅ DDP · ✅ single node (Ray Train, one worker per GPU) · ✅ multi-node Ray cluster · ☑️ SLURM (`scripts/submit.sh`) · 🔜 hybrid sharding (HSDP) · 🔜 context parallelism (Ulysses) |
+| **Parallelism** | ✅ FSDP2 `FULL_SHARD` · ✅ `SHARD_GRAD_OP` · ✅ hybrid sharding (HSDP; one node validated) · ✅ CPU offload · ✅ DDP · ✅ single node (Ray Train, one worker per GPU) · ✅ multi-node Ray cluster · ☑️ SLURM (`scripts/submit.sh`) · 🔜 context parallelism (Ulysses) |
 | **Kernels** | ✅ FlashAttention 2 varlen, document-isolated · ✅ grouped-GEMM MoE · ✅ fused linear + cross-entropy · ✅ Liger Kernel (`auto`) · ✅ SDPA / eager fallbacks |
 | **Optimizers** | ✅ fused AdamW · ✅ any `torch.optim` class · ✅ Muon, AdEMAMix, Adan, Lion · 🧪 GaLore |
 | **Data** | ✅ Parquet tokenisation cache (Ray Data) · ✅ ChatML / Alpaca / ShareGPT + custom formats · ✅ UltraChat, local JSONL / JSON / Parquet · ☑️ OpenAssistant, RedPajama sample |
-| **Checkpoints** | ✅ sharded DCP with an atomic completion marker · ✅ resume with the exact data position · ✅ export to Hugging Face format (merged, adapter, or both) |
+| **Checkpoints** | ✅ sharded DCP with an atomic completion marker · ✅ resume with the exact data position · ✅ resume across FSDP variants · ✅ graceful stop (signal / `STOP` file → checkpoint, exit 75) · ✅ export to Hugging Face format (merged, adapter, or both) |
 | **Serving & RL** | ✅ `vllm serve` on exports · ✅ weight sync into a running vLLM engine · ✅ `bhaskera-infer` (vLLM, HF fallback) · 🔜 RL trainer |
 | **Evaluation** | ✅ validation loss / perplexity / token accuracy · ✅ ARC-Easy · ☑️ HellaSwag, ARC-Challenge |
 | **Observability** | ✅ loss, grad-norm, real-token tok/s, padding, peak memory · ✅ Ray Train metrics · ✅ MLflow · ☑️ W&B, Ray Dashboard / Prometheus, NVML telemetry |
@@ -389,6 +392,7 @@ Any causal LM that loads with `AutoModelForCausalLM` — from the Hub or a local
 |---|---|
 | [User guide](docs/GUIDE.md) | installation, CLIs, configuration, workflows (SFT, long context, CPT, QLoRA, evaluation), MoE, export / serving / weight sync, inference, multi-node and SLURM, extending |
 | [Benchmarks](docs/BENCHMARKS.md) | every measured number with ranges, methodology, correctness checks, reproduction |
+| [Technical reference](docs/TECHNICAL_REFERENCE.md) | formal specification of the framework: scope, terms, architecture, requirements and their verification, operation, limitations |
 | [Release validation](docs/RELEASE_VALIDATION.md) | what was tested for this release, on which hardware and software, and the results |
 | [Architecture](docs/ARCHITECTURE.md) | design reference: process model, module internals, design decisions, extension recipes |
 | [Code flow](docs/CODE_FLOW.md) | call-level walkthrough of a training run |
@@ -399,7 +403,7 @@ Any causal LM that loads with `AutoModelForCausalLM` — from the Hub or a local
 
 - **RL fine-tuning** — rollouts on vLLM, rewards and policy optimisation, built on the weight sync that ships in 3.0.
 - **Context parallelism** (Ulysses-style) for single documents larger than one GPU's memory.
-- **Hybrid sharding** (HSDP) for large multi-node FSDP2 jobs.
+- **Multi-node HSDP validation** (implemented; validated on one node so far).
 
 ## Contributing
 

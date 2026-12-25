@@ -54,6 +54,7 @@ trip as long as the run that resumes uses the same ``moe.expert_backend``.
 """
 from __future__ import annotations
 
+import itertools
 import logging
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
@@ -72,6 +73,14 @@ logger = logging.getLogger(__name__)
 
 _PROBE_TOKENS = 64
 _REL_TOL = 3e-2
+# Probe input scales. Real block inputs are normalised activations whose
+# scale is set by the preceding norm's weights; at one fixed scale a large
+# shared expert can swamp the routed part below bf16 resolution, leaving it
+# unverifiable. Every scale must match in total; the routed part is checked
+# where it is best resolved.
+_PROBE_SCALES = (1.0, 0.1, 0.01)
+# Below this share of the block output the routed part is not resolvable.
+_MIN_ROUTED_SHARE = 0.02
 
 # original block class -> its fused subclass (one per class, so isinstance
 # checks against the original class keep working everywhere).
@@ -228,6 +237,14 @@ class _Plan:
     template: Any = None
     template_leaves: dict = field(default_factory=dict)
     flat_input: bool = False
+    # router that only accepts the block's [B, T, H] input
+    router_nd: bool = False
+    # latent experts: the block projects H -> L before dispatch and L -> H
+    # after the weighted combine (optional norms on the L side)
+    latent_in: Optional[str] = None
+    latent_in_norm: Optional[str] = None
+    latent_out_norm: Optional[str] = None
+    latent_out: Optional[str] = None
 
 
 def _rel_err(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -235,8 +252,13 @@ def _rel_err(a: torch.Tensor, b: torch.Tensor) -> float:
     return ((a - b).abs().max() / b.abs().max().clamp_min(1e-6)).item()
 
 
+def _expert_linears(expert: nn.Module) -> dict:
+    """Every Linear inside the expert by dotted path (gate/up may sit in a child module)."""
+    return {n: m for n, m in expert.named_modules() if n and isinstance(m, nn.Linear)}
+
+
 def _infer_expert_form(expert: nn.Module, hidden: int) -> Optional[_ExpertForm]:
-    linears = {n: m for n, m in expert.named_children() if isinstance(m, nn.Linear)}
+    linears = _expert_linears(expert)
     if any(m.bias is not None for m in linears.values()) or len(linears) not in (2, 3):
         return None
 
@@ -307,15 +329,15 @@ def _make_template(obj, path=()):
     return path
 
 
-def _route(block: nn.Module, plan: _Plan, x2d: torch.Tensor):
+def _route(block: nn.Module, plan: _Plan, x2d: torch.Tensor, x_nd: Optional[torch.Tensor] = None):
     """Returns (topk_idx [T,k], topk_w [T,k], router_outputs tuple)."""
     router = getattr(block, plan.router_attr)
     if plan.router_kind == "tuple":
-        outs = router(x2d)
-        topk_w = outs[plan.tuple_w_pos]
+        outs = router(x_nd if plan.router_nd and x_nd is not None else x2d)
+        topk_w = outs[plan.tuple_w_pos].reshape(x2d.shape[0], -1)
         if plan.scale != 1.0:   # block-level routed scaling applied after the router
             topk_w = topk_w * plan.scale
-        return outs[plan.tuple_idx_pos], topk_w, tuple(outs)
+        return outs[plan.tuple_idx_pos].reshape(x2d.shape[0], -1), topk_w, tuple(outs)
 
     if plan.router_fp32 and getattr(router, "_bhaskera_fp32_unit", False):
         # Its own fp32 FSDP unit: must go through __call__ so it is unsharded.
@@ -352,12 +374,27 @@ def _shared_out(block: nn.Module, plan: _Plan, x2d: torch.Tensor) -> Optional[to
     return s
 
 
+def _routed_out(block: nn.Module, plan: _Plan, x2d, topk_idx, topk_w, experts) -> torch.Tensor:
+    """Routed-expert output in the block's width (latent projections applied around dispatch)."""
+    xr = x2d
+    if plan.latent_in:
+        xr = getattr(block, plan.latent_in)(xr)
+        if plan.latent_in_norm:
+            xr = getattr(block, plan.latent_in_norm)(xr)
+    y = _dispatch_combine(xr, topk_idx, topk_w, experts)
+    if plan.latent_out:
+        if plan.latent_out_norm:
+            y = getattr(block, plan.latent_out_norm)(y)
+        y = getattr(block, plan.latent_out)(y)
+    return y
+
+
 def _fused_block_forward(self, hidden_states, *args, **kwargs):
     plan: _Plan = self._bhaskera_moe_plan
     shape = hidden_states.shape
     x2d = hidden_states.reshape(-1, shape[-1])
-    topk_idx, topk_w, router_outs = _route(self, plan, x2d)
-    y = _dispatch_combine(x2d, topk_idx, topk_w, getattr(self, plan.experts_attr))
+    topk_idx, topk_w, router_outs = _route(self, plan, x2d, hidden_states)
+    y = _routed_out(self, plan, x2d, topk_idx, topk_w, getattr(self, plan.experts_attr))
     s = _shared_out(self, plan, x2d)
     if s is not None:
         y = y + s.to(y.dtype)
@@ -416,11 +453,40 @@ def _build_plan(
     if hidden is None:
         return None, "cannot infer hidden size from router"
 
+    # Experts usually read the block's width; latent MoE experts read a
+    # narrower L the block projects to first.
     form = _infer_expert_form(experts[0], hidden)
+    expert_hidden = hidden
+    if form is None:
+        for L in sorted({m.in_features for m in _expert_linears(experts[0]).values()} - {hidden}):
+            form = _infer_expert_form(experts[0], L)
+            if form is not None:
+                expert_hidden = L
+                break
     if form is None:
         return None, "expert MLP form not recognised"
 
     others = [n for n, _ in _children_with_params(block) if n not in (experts_attr, router_attr)]
+    latent_cands: list[dict] = [{}]
+    if expert_hidden != hidden:
+        def _lin(n, i, o):
+            m = getattr(block, n)
+            return isinstance(m, nn.Linear) and m.in_features == i and m.out_features == o
+        ins = [n for n in others if _lin(n, hidden, expert_hidden)]
+        outs_ = [n for n in others if _lin(n, expert_hidden, hidden)]
+        norms = [n for n in others
+                 if not isinstance(getattr(block, n), nn.Linear)
+                 and all(p_.dim() == 1 and p_.numel() == expert_hidden
+                         for p_ in getattr(block, n).parameters())]
+        if len(ins) != 1 or len(outs_) != 1:
+            return None, (f"experts read width {expert_hidden} != {hidden} but the block has no "
+                          "unique H->L / L->H projection pair")
+        latent_cands = []
+        for n_in in [None] + norms:
+            for n_out in [None] + [n for n in norms if n != n_in]:
+                latent_cands.append(dict(latent_in=ins[0], latent_in_norm=n_in,
+                                         latent_out_norm=n_out, latent_out=outs_[0]))
+        others = [n for n in others if n not in set(ins + outs_ + norms)]
     shared_gate = next(
         (n for n in others if isinstance(getattr(block, n), nn.Linear)
          and getattr(block, n).out_features == 1), None,
@@ -439,7 +505,12 @@ def _build_plan(
             flat_input = True
         ref_leaves = dict(_flatten(ref))
         x2d = x3d.view(-1, hidden)
-        r_out = router(x2d)
+        router_nd = False
+        try:
+            r_out = router(x2d)
+        except Exception:
+            r_out = router(x3d)              # router written for [B, T, H] input only
+            router_nd = True
 
     hidden_path = next(
         (pth for pth, leaf in ref_leaves.items()
@@ -449,6 +520,13 @@ def _build_plan(
     if hidden_path is None:
         return None, "could not locate hidden-state output"
     ref_y = ref_leaves[hidden_path]
+    probes = [(x3d, x2d, ref_y.reshape(x2d.shape))]
+    with torch.no_grad():
+        for sc in _PROBE_SCALES[1:]:
+            xs3 = x3d * sc
+            out = block(xs3.view(-1, hidden) if flat_input else xs3)
+            leaf = dict(_flatten(out))[hidden_path]
+            probes.append((xs3, xs3.view(-1, hidden), leaf.reshape(x2d.shape)))
 
     E = len(experts)
     k = profile.experts_per_token or 2
@@ -471,6 +549,8 @@ def _build_plan(
                 if float(v) not in scales:
                     scales.append(float(v))
     if isinstance(r_out, torch.Tensor):
+        if router_nd:
+            return None, "router needs [B, T, H] input and returns logits (unsupported)"
         if r_out.shape[-1] != E:
             return None, f"router output last dim {r_out.shape[-1]} != num experts {E}"
         for sf in ("softmax", "sigmoid"):
@@ -479,17 +559,19 @@ def _build_plan(
                     route_cands.append(dict(router_kind="logits", score_fn=sf, renorm=rn,
                                             scale=sc, router_fp32=False))
     elif isinstance(r_out, (tuple, list)):
+        def _rows(t):
+            return t.reshape(-1, t.shape[-1]).shape[0] if t.dim() >= 2 else -1
         idx_pos = [i for i, t in enumerate(r_out) if isinstance(t, torch.Tensor)
-                   and not t.is_floating_point() and t.dim() == 2 and t.shape[0] == x2d.shape[0]]
+                   and not t.is_floating_point() and t.dim() >= 2 and _rows(t) == x2d.shape[0]]
         w_pos = [i for i, t in enumerate(r_out) if isinstance(t, torch.Tensor)
-                 and t.is_floating_point() and t.dim() == 2 and t.shape[0] == x2d.shape[0]
-                 and t.shape[1] != E]
+                 and t.is_floating_point() and t.dim() >= 2 and _rows(t) == x2d.shape[0]
+                 and t.shape[-1] != E]
         if len(idx_pos) != 1 or len(w_pos) != 1:
             return None, "router tuple has no unique (top-k index, top-k weight) pair"
-        k = r_out[idx_pos[0]].shape[1]
+        k = r_out[idx_pos[0]].shape[-1]
         for sc in scales:
             route_cands.append(dict(router_kind="tuple", tuple_idx_pos=idx_pos[0],
-                                    tuple_w_pos=w_pos[0], scale=sc))
+                                    tuple_w_pos=w_pos[0], scale=sc, router_nd=router_nd))
     else:
         return None, f"unsupported router output type {type(r_out).__name__}"
 
@@ -502,35 +584,61 @@ def _build_plan(
     if hint is not None:
         route_cands.sort(key=lambda rc: rc != hint[0])
         shared_modes.sort(key=lambda m: m != hint[1])
+        latent_cands.sort(key=lambda lc: lc != hint[2])
 
     # Stack expert weights once for probing (and later for real).
     w_in, w_out = _stack_expert_weights(experts, form)
     fused = FusedExperts(w_in, w_out, form.act, form.gated, backend="loop")
 
-    for rc in route_cands:
-        for sm in shared_modes:
-            plan = _Plan(
-                experts_attr=experts_attr, router_attr=router_attr, form=form,
-                num_experts=E, top_k=k, shared_attrs=shared_attrs,
-                shared_gate_attr=shared_gate, shared_mode=sm, flat_input=flat_input, **rc,
-            )
-            with torch.no_grad():
-                ti, tw, routs = _route(block, plan, x2d)
-                y = _dispatch_combine(x2d, ti, tw, fused)
-                s = _shared_out(block, plan, x2d)
-                if s is not None:
-                    y = y + s.to(y.dtype)
-            if _rel_err(y, ref_y.reshape(y.shape)) >= _REL_TOL:
-                continue
-            ok = _attach_template(plan, ref, hidden_path, routs, x3d.shape, flat_input)
-            if not ok:
-                return None, "block output contains tensors not traceable to the router"
-            plan.router_fp32 = router_fp32 and plan.router_kind == "logits"
-            plan._hint = (rc, sm)
-            plan._probe_err = _rel_err(y, ref_y.reshape(y.shape))
-            plan._stacked = (w_in, w_out)
-            return plan, "ok"
+    for rc, sm, lc in itertools.product(route_cands, shared_modes, latent_cands):
+        plan = _Plan(
+            experts_attr=experts_attr, router_attr=router_attr, form=form,
+            num_experts=E, top_k=k, shared_attrs=shared_attrs,
+            shared_gate_attr=shared_gate, shared_mode=sm, flat_input=flat_input,
+            **rc, **lc,
+        )
+        ok, routs, y, ref2d = _check_candidate(block, plan, fused, probes)
+        if not ok:
+            continue
+        ok = _attach_template(plan, ref, hidden_path, routs, x3d.shape, flat_input)
+        if not ok:
+            return None, "block output contains tensors not traceable to the router"
+        plan.router_fp32 = router_fp32 and plan.router_kind == "logits"
+        plan._hint = (rc, sm, lc)
+        plan._probe_err = _rel_err(y, ref_y.reshape(y.shape))
+        plan._stacked = (w_in, w_out)
+        return plan, "ok"
     return None, "no routing/shared-expert candidate reproduced the block output"
+
+
+def _check_candidate(block, plan: _Plan, fused, probes):
+    """
+    Accept a plan only if, at every probe scale, the fused block output
+    matches the original, and the routed part alone matches where it is best
+    resolved. Total-only checks are not enough: when shared experts dominate
+    the output, a wrong routed path still fits the total (seen on a latent
+    MoE: wrong norm placement, 2.8% total error, garbage model).
+    """
+    best = None                       # (share, routed_err) at the best-resolved scale
+    first = None
+    for xs3, xs2, ref2d in probes:
+        with torch.no_grad():
+            ti, tw, routs = _route(block, plan, xs2, xs3)
+            y_routed = _routed_out(block, plan, xs2, ti, tw, fused)
+            s = _shared_out(block, plan, xs2)
+            y = y_routed if s is None else y_routed + s.to(y_routed.dtype)
+        if first is None:
+            first = (routs, y, ref2d)
+        if _rel_err(y, ref2d) >= _REL_TOL:
+            return False, None, None, None
+        if s is None:
+            continue
+        share = (y_routed.float().abs().max() / ref2d.float().abs().max().clamp_min(1e-6)).item()
+        if best is None or share > best[0]:
+            best = (share, _rel_err(y_routed, ref2d - s.to(ref2d.dtype)))
+    if best is not None and (best[0] < _MIN_ROUTED_SHARE or best[1] >= _REL_TOL):
+        return False, None, None, None
+    return True, first[0], first[1], first[2]
 
 
 def _attach_template(plan: _Plan, ref, hidden_path, router_outs, in_shape, flat_input) -> bool:
@@ -560,9 +668,9 @@ def _attach_template(plan: _Plan, ref, hidden_path, router_outs, in_shape, flat_
 
 def _stack_expert_weights(experts: list[nn.Module], form: _ExpertForm):
     w_in = torch.stack([
-        torch.cat([getattr(e, n).weight.data for n in form.in_names], dim=0) for e in experts
+        torch.cat([e.get_submodule(n).weight.data for n in form.in_names], dim=0) for e in experts
     ])
-    w_out = torch.stack([getattr(e, form.out_name).weight.data for e in experts])
+    w_out = torch.stack([e.get_submodule(form.out_name).weight.data for e in experts])
     trainable = any(p.requires_grad for e in experts for p in e.parameters())
     w_in.requires_grad_(trainable)
     w_out.requires_grad_(trainable)
@@ -666,3 +774,64 @@ def to_native_state_dict(model: nn.Module, state_dict: dict) -> dict:
                 out[f"{base}.{e}.{plan.form.in_names[j]}.weight"] = chunk.clone()
             out[f"{base}.{e}.{plan.form.out_name}.weight"] = w_out[e].clone()
     return out
+
+
+def _block_probe_input(block: nn.Module, hidden: int) -> torch.Tensor:
+    p = next(block.parameters())
+    gen = torch.Generator(device="cpu").manual_seed(4321)
+    return torch.randn(1, _PROBE_TOKENS, hidden, generator=gen).to(p.device, p.dtype)
+
+
+def verify_expert_gradients(model: nn.Module, profile: ModelProfile) -> None:
+    """
+    Every MoE block still running its own expert loop must let autograd
+    reach its experts. Remote code released for inference often runs that
+    loop under ``torch.no_grad()``: training then "works" — the loss falls
+    through the shared experts and residual stream — while routed experts,
+    routing weights and every gradient through the routed path are silently
+    zero. One block per class is probed (one forward + backward on random
+    tokens); a block whose expert weights receive no gradient stops the run.
+    """
+    seen: set[type] = set()
+    for name, block in model.named_modules():
+        experts = next((c for n, c in block.named_children()
+                        if n.lower() in _EXPERT_LEAF_NAMES and isinstance(c, nn.ModuleList)), None)
+        if experts is None or type(block) in seen or hasattr(block, "_bhaskera_moe_plan"):
+            continue
+        seen.add(type(block))
+        router = next((m for n, m in _children_with_params(block) if _looks_like_router(n.lower())),
+                      None)
+        w = getattr(router, "weight", None)
+        if not isinstance(w, torch.Tensor) or w.dim() != 2 or w.device.type == "meta":
+            continue
+        params = [p for p in experts.parameters()]
+        flags = [p.requires_grad for p in params]
+        grads = [p.grad for p in params]
+        try:
+            for p in params:
+                p.requires_grad_(True)
+                p.grad = None
+            x = _block_probe_input(block, int(w.shape[1])).requires_grad_(True)
+            try:
+                out = block(x)
+            except Exception:
+                out = block(x.view(-1, x.shape[-1]))
+            y = next((t for _, t in _flatten(out) if isinstance(t, torch.Tensor)
+                      and t.is_floating_point() and t.numel() == x.numel()), None)
+            if y is None or not y.requires_grad:
+                reached = False
+            else:
+                y.float().sum().backward()
+                reached = any(p.grad is not None and bool(p.grad.abs().sum() > 0) for p in params)
+        finally:
+            for p, f, g in zip(params, flags, grads):
+                p.grad = g
+                p.requires_grad_(f)
+        if not reached:
+            raise RuntimeError(
+                f"MoE block {type(block).__name__} ({name}) runs its experts without autograd "
+                "(inference-only code, e.g. an expert loop under torch.no_grad()): expert weights, "
+                "routing weights and gradients through the routed path would all be zero. "
+                "Bhaskera's fused expert path could not take this block over "
+                "(see the 'Fused MoE ... kept native' warning above); with "
+                "moe.expert_backend: native, switch to auto.")

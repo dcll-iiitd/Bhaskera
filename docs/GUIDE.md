@@ -106,6 +106,10 @@ sbatch --nodes=2 --gres=gpu:8 --partition=<yours> scripts/submit.sh --config con
 
 The worker count defaults to nodes × GPUs per node. The script lets NCCL auto-detect the fabric and only adds what NCCL cannot find on its own (the aws-ofi-nccl plugin on AWS EFA, a socket interface on plain Ethernet); any `NCCL_*` variable you export first wins.
 
+**Graceful stop (preemption, time limits, manual).** Create a file named `STOP` in `checkpoint.save_dir` and training finishes its current optimizer step, saves a checkpoint there (with the data position, so nothing is repeated or skipped), and exits with code **75**. Rerun the same command to resume; the file is renamed to `STOP.consumed-step<N>` so the resumed run does not stop at once. `scripts/submit.sh` does this for you: it asks SLURM for `USR1` ten minutes before the time limit (`#SBATCH --signal=B:USR1@600`) and also reacts to `TERM` (preemption, `scancel`) — but `TERM` only leaves SLURM's `KillWait` (often 30 s) to save, so large models should rely on the `USR1` warning; add `--requeue` to have SLURM restart the job. Under plain `torchrun`, `SIGTERM` / `SIGUSR1` to the training processes work directly.
+
+**Ray temp directory.** Ray keeps Unix sockets under `$RAY_TMPDIR/ray/session_…/sockets/`, and such paths are limited to 107 bytes, so `RAY_TMPDIR` must be at most ~35 characters (Bhaskera warns when it is longer). If Ray's dashboard still fails to start, the last start-up attempt runs without it — training does not need it.
+
 ## Command-line tools
 
 | Command | Purpose |
@@ -172,6 +176,8 @@ Raw text, one `{"text": ...}` per line — documents are joined with EOS and cut
 
 `lora.enabled: true` with `r` (rank), `alpha` (the update is scaled by `alpha / r`; `alpha = 2r` is a common choice), `dropout`, and `target_modules` — `["auto"]` finds the attention and MLP projections structurally, or list module names (`[q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]` for Llama / Qwen / Mistral). `modules_to_save` trains whole modules alongside the adapters (e.g. `embed_tokens` and `lm_head` when adding tokens). LoRA usually wants ~10× the full fine-tuning learning rate (1e-4 – 3e-4). Every option, annotated: [`configs/examples/lora_hyperparameters.yaml`](../configs/examples/lora_hyperparameters.yaml).
 
+After the first step, Bhaskera lists any trainable tensor that received no gradient (`… received no gradient in the first step and will not be trained`). With LoRA this usually means the model's own code reads a Linear's `.weight` directly instead of calling the module — common in remote code that fuses gate and up projections into one matmul — so an adapter there is bypassed; or the module sits in a part of the model the training forward never runs, such as a multi-token-prediction head. Leave those modules out of `target_modules`. Training and resume still work if you don't; the adapters just stay at their initial values.
+
 ### QLoRA
 
 `model.quantization: qlora` + `training.distributed.strategy: ddp` (NF4 base from BitsAndBytes, full-precision adapters; `pip install bitsandbytes`). FSDP2 cannot shard 4-bit weights, so the combination with FSDP fails fast. Example: [`configs/examples/qlora.yaml`](../configs/examples/qlora.yaml).
@@ -200,6 +206,7 @@ Validation needs `data.val_tokenized_path`; benchmarks load from HF `datasets`. 
 - **Aux loss**: router logits are captured by hooks; the Switch-style load-balancing loss is added once with `moe.aux_loss_weight`. The logged `loss` is pure cross-entropy.
 - **LoRA**: auto targets exclude experts unless `lora.include_experts: true`.
 - `moe.expert_backend: native` disables both fast paths.
+- **Inference-only remote code** is common for new MoE releases. Bhaskera adapts it generically and verifies every step: routers that refuse train mode (`assert not self.training`) run in eval mode during training when nothing in them depends on the mode; latent MoE blocks (the block projects to a narrower width before the experts and back after) and experts whose gate/up projections sit in a child module are fused like any other block; and a block that stays on its own expert loop must let gradients reach its experts — remote code that runs that loop under `torch.no_grad()` would otherwise train with zero gradient to every routed expert while the loss still falls, so Bhaskera stops with an explanation.
 
 Checkpoints of fused models store experts stacked (`experts.w_in` / `experts.w_out`); resume with the same `expert_backend`, and use `bhaskera-export` to get original HF names.
 
@@ -275,7 +282,7 @@ for g in engine.generate(["Explain attention.", [{"role": "user", "content": "Hi
 What this release implements and validates, so you know which settings are safe to use. Anything outside this list is rejected when the config is loaded (`config.validate_config`), not silently replaced.
 
 **Implemented and validated on GPUs** (8× H100, see [docs/RELEASE_VALIDATION.md](RELEASE_VALIDATION.md)):
-- Sharding: FSDP2 `FULL_SHARD` (default) and DDP, single node and a 2-node Ray cluster. `SHARD_GRAD_OP` is implemented but not re-validated in this release.
+- Sharding: FSDP2 `FULL_SHARD` (default), `SHARD_GRAD_OP`, `HYBRID_SHARD` / `HYBRID_SHARD_ZERO2` and CPU offload, and DDP; single node and a 2-node Ray cluster. HSDP is validated on one node (2 × 4 mesh); multi-node HSDP is implemented but not validated. See [FSDP variants](#fsdp-variants).
 - Precision: BF16 compute with FP32 gradient reduction (default), or FP32. FP16 is **rejected**: it needs loss scaling, which Bhaskera does not implement.
 - Training: full fine-tuning, LoRA, QLoRA (DDP only), SFT with packing, continual pre-training; checkpoint → resume (weights, optimizer, LR schedule, data position, epoch, per-rank RNG) → HF export → vLLM.
 - MoE: grouped-GEMM experts (verified per block) and the model's own expert loop; under FSDP2 the latter needs `set_reduce_scatter_unused_params` (PyTorch 2.14 has it; older versions fail at start-up with an explanation).
@@ -284,9 +291,25 @@ What this release implements and validates, so you know which settings are safe 
 
 **Data.** Every training row has at least one supervised target after truncation (others are dropped at tokenisation). Ray Train gives each worker an equal, disjoint share of each epoch; up to `world_size × batch_size − 1` rows per epoch are left out by the equal split and `drop_last`.
 
-**Not implemented:** hybrid / 2-D sharding (HSDP), FSDP CPU offload, tensor / pipeline / context parallelism, FP16 training.
+**Hybrid state-space / latent-MoE / MLA stacks** (Mamba-2 layers, latent MoE layers and MLA attention in one stack, released as remote code): LoRA SFT validated on GPU in this release — training, validation, checkpoints, HF export and reload — with `mamba-ssm` and `causal-conv1d` installed (their CUDA kernels are what make the Mamba layers trainable; build them against your torch with `-std=c++20`, as `setup.sh` does for flash-attn). Such models train unpacked. Serving needs a vLLM that knows the architecture.
 
-**Memory notes.** Padding-free packing with FlashAttention uses `O(tokens)` attention memory. Without FlashAttention (SDPA / eager), packed rows need a dense block-diagonal mask, `O(seq_len²)` per row — fine at 2k–4k tokens, prohibitive at 32k+. Use `attn_impl: flash_attention_2` for long context.
+**Not implemented:** tensor / pipeline / context parallelism, FP16 training.
+
+### FSDP variants
+
+`training.distributed.fsdp` picks how FSDP2 shards (measured trade-offs on 8× H100: [RELEASE_VALIDATION.md § FSDP2 variants](RELEASE_VALIDATION.md#gpu-validation--fsdp2-variants-2026-12-24--25)):
+
+| Setting | What it does | Use it when |
+|---|---|---|
+| `sharding_strategy: FULL_SHARD` (default) | ZeRO-3: parameters re-sharded after forward, all-gathered again for backward | default — least memory without offload |
+| `SHARD_GRAD_OP` | ZeRO-2: layers stay unsharded between forward and backward (one all-gather per layer per step) | memory to spare; measured 2–11 % faster at up to ~2× peak memory |
+| `HYBRID_SHARD` / `HYBRID_SHARD_ZERO2` | 2-D mesh: shard within groups of `hybrid_shard_size` GPUs (default: one node), replicate across groups | multi-node jobs, so all-gathers stay inside a node; on one node it only adds communication |
+| `cpu_offload: true` | sharded parameters, gradients and optimizer state in pinned host memory; the optimizer step runs on the CPU | a model does not fit otherwise — measured 52–63 % less GPU memory, 5–9× slower |
+| `activation_checkpointing: false` | keep activations instead of recomputing them | memory to spare; measured 12–28 % faster |
+
+All variants train the same model (per-step loss within bf16 noise of `FULL_SHARD`), and a checkpoint written under one resumes under another. `shard_experts_individually` is refused while the model's own expert loop is used: ranks routing to different experts would all-gather different units.
+
+**Memory notes.** Padding-free packing with FlashAttention uses `O(tokens)` attention memory. Without FlashAttention (SDPA / eager), packed rows need a dense block-diagonal mask, `O(seq_len²)` per row — fine at 2k–4k tokens, prohibitive at 32k+. Use `attn_impl: flash_attention_2` for long context. Both paths are checked at start-up; models that mix tokens outside attention (state-space / Mamba or convolution layers) cannot keep packed documents apart and stop with `pack_sequences` — train them unpacked.
 
 ## Extending Bhaskera
 
@@ -324,9 +347,9 @@ Distributed paths (FSDP2, DDP, Ray, vLLM) are validated by running jobs — see 
 
 ## Dependencies and validated versions
 
-Core: `torch>=2.4`, `transformers>=5.0,<6.0`, `ray[train,data,default]>=2.10`, `peft>=0.18`, `accelerate`, `datasets`, `safetensors`, `liger-kernel>=0.5`, `nvidia-ml-py`, `omegaconf`, `pyyaml`, `numpy`, `pandas`, `psutil`, `tqdm`.
-Extras: `flash` (`flash-attn>=2.5`), `vllm` (`vllm>=0.24`; install first — it pins torch), `wandb`, `mlflow`, `dev` (`pytest`, `ruff`). QLoRA additionally needs `bitsandbytes`.
+Core: `torch>=2.4`, `transformers>=5.0,<6.0`, `ray[train,data,default]>=2.10`, `peft>=0.18`, `accelerate`, `datasets`, `safetensors`, `liger-kernel>=0.5`, `nvidia-ml-py`, `pyyaml`, `numpy`, `psutil`, `tqdm`, `packaging`.
+Extras: `flash` (`flash-attn>=2.5`), `vllm` (`vllm>=0.24`; install first — it pins torch), `wandb`, `mlflow`, `dev` (`pytest`, `ruff`). QLoRA additionally needs `bitsandbytes`; Mamba / hybrid state-space models need `mamba-ssm` and `causal-conv1d` (`bash setup.sh --ssm`).
 
 Grouped-GEMM experts need `torch>=2.8` (`torch._grouped_mm`) on sm90+ in bf16; elsewhere Bhaskera falls back to sorted per-expert matmuls automatically.
 
-**Validated stack** (8× H100 80 GB SXM, one node): torch 2.14.0 + CUDA 13.0, transformers 5.22.2, vLLM 0.34.0, PEFT 0.22, Ray 2.60.1, flash-attn 2.8.3 (source build, sm90), liger-kernel 0.8.5, Python 3.12, NVIDIA driver 580.105.
+**Validated stack** (8× H100 80 GB SXM, one node): torch 2.14.0 + CUDA 13.0, transformers 5.22.2, vLLM 0.34.0, PEFT 0.22, Ray 2.60.1, flash-attn 2.8.3 (source build, sm90), liger-kernel 0.8.5, mamba-ssm 2.3.2.post1 + causal-conv1d 1.7.0 (source builds, sm90; hybrid-model runs), Python 3.12, NVIDIA driver 580.105.

@@ -218,3 +218,121 @@ def test_router_collector_captures_once_per_forward(fuse):
     aux_masked = extract_aux_loss(col.as_output(), prof, token_mask=mask)
     assert aux_all is not None and aux_masked is not None
     assert not torch.allclose(aux_all, aux_masked)   # padding rows were dropped
+
+
+# ── Latent MoE written as inference-only remote code ────────────────────
+# Experts read a narrower width L (the block projects H -> L, normalises,
+# dispatches, normalises, projects back), gate/up sit inside a child module,
+# the router takes only [B, T, H] and returns (ids, weights), and the expert
+# loop runs under torch.no_grad() — so natively no gradient reaches experts.
+L = 16
+
+
+class _RMS(nn.Module):
+    def __init__(self, d):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(d) + 0.1 * torch.randn(d))
+
+    def forward(self, x):
+        return x * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + 1e-6).to(x.dtype) * self.weight
+
+
+class _FC1(nn.Module):
+    def __init__(self, i, o):
+        super().__init__()
+        self.gate_proj = nn.Linear(i, o, bias=False)
+        self.up_proj = nn.Linear(i, o, bias=False)
+
+    def forward(self, x, act):
+        g, u = F.linear(x, torch.cat([self.gate_proj.weight, self.up_proj.weight])).chunk(2, -1)
+        return act(g) * u
+
+
+class _NestedMLP(nn.Module):
+    def __init__(self, d, inter):
+        super().__init__()
+        self.act_fn = nn.SiLU()
+        self.linear_fc1 = _FC1(d, inter)
+        self.linear_fc2 = nn.Linear(inter, d, bias=False)
+
+    def forward(self, x, token_probs=None):
+        h = self.linear_fc1(x, self.act_fn)
+        if token_probs is not None:                 # router weight applied before fc2
+            h = h * token_probs.unsqueeze(-1).to(h.dtype)
+        return self.linear_fc2(h)
+
+
+class _NdRouter(nn.Module):
+    def __init__(self, E, k):
+        super().__init__()
+        self.k = k
+        self.weight = nn.Parameter(torch.randn(E, H) * 0.2)
+
+    def forward(self, h):
+        b, s, d = h.shape                           # 3-D input only
+        scores = torch.sigmoid(F.linear(h.view(-1, d).float(), self.weight.float()))
+        idx = scores.topk(self.k, dim=-1).indices
+        w = scores.gather(1, idx)
+        return idx, w / w.sum(-1, keepdim=True) * 2.0
+
+
+class LatentMoE(nn.Module):
+    def __init__(self, E=8, k=2):
+        super().__init__()
+        self.fc1_latent_proj = nn.Linear(H, L, bias=False)
+        self.fc2_latent_proj = nn.Linear(L, H, bias=False)
+        self.fc1_latent_norm = _RMS(L)
+        self.fc2_latent_norm = _RMS(L)
+        self.experts = nn.ModuleList([_NestedMLP(L, 24) for _ in range(E)])
+        self.router = _NdRouter(E, k)
+        self.shared_experts = _NestedMLP(H, 40)
+
+    def forward(self, h):
+        idx, w = self.router(h)
+        x = self.fc1_latent_norm(self.fc1_latent_proj(h)).view(-1, L)
+        y = self._moe_infer(x, idx, w).view(*h.shape[:-1], L)
+        y = self.fc2_latent_proj(self.fc2_latent_norm(y))
+        return y + self.shared_experts(h), idx.view(*h.shape[:-1], -1)
+
+    @torch.no_grad()
+    def _moe_infer(self, x, idx, w):
+        out = torch.zeros_like(x)
+        for e, expert in enumerate(self.experts):
+            tok, slot = torch.where(idx == e)
+            if tok.numel():
+                out.index_add_(0, tok, expert(x[tok], token_probs=w[tok, slot]))
+        return out
+
+
+def test_latent_nested_nd_router_block_is_fused_and_trains():
+    torch.manual_seed(0)
+    native = Toy(LatentMoE)
+    fused = copy.deepcopy(native)
+    n = apply_fused_moe(fused, _cfg(), _profile(2))
+    assert n == len([m for m in native.modules() if isinstance(m, LatentMoE)])
+    x = torch.randn(2, 8, H)
+    (yf, rf), (yn, rn) = fused(x), native(x)
+    torch.testing.assert_close(yf, yn, rtol=2e-3, atol=2e-4)
+    assert all(torch.equal(a, b) for a, b in zip(rf, rn))
+
+    yf.sum().backward()
+    blk = next(m for m in fused.modules() if isinstance(m, LatentMoE))
+    assert blk.experts.w_in.grad is not None and blk.experts.w_in.grad.abs().sum() > 0
+    assert blk.router.weight.grad is not None and blk.router.weight.grad.abs().sum() > 0
+    assert blk.fc1_latent_proj.weight.grad.abs().sum() > 0
+
+    # Export goes back to the nested per-expert names.
+    sd = to_native_state_dict(fused, fused.state_dict())
+    assert set(sd) == set(native.state_dict())
+
+
+def test_native_block_without_expert_gradients_is_refused():
+    from bhaskera.models.moe_fused import verify_expert_gradients
+
+    torch.manual_seed(0)
+    model = Toy(LatentMoE)
+    assert apply_fused_moe(model, _cfg("native"), _profile(2)) == 0
+    with pytest.raises(RuntimeError, match="without autograd"):
+        verify_expert_gradients(model, _profile(2))
+    # A trainable native block passes.
+    verify_expert_gradients(Toy(SoftmaxMoE), _profile(2))

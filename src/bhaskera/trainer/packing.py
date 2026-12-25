@@ -223,6 +223,52 @@ def verify_packed_attention(model: torch.nn.Module, device: torch.device) -> str
     return None
 
 
+def verify_mask4d_isolation(model: torch.nn.Module, device: torch.device,
+                            dtype: torch.dtype) -> bool:
+    """
+    Same exact-zero gradient test as ``verify_packed_attention`` for the
+    4-D block-diagonal mask path (SDPA / eager). The mask isolates
+    *attention* only: a model that also mixes tokens elsewhere — state-space
+    (Mamba) or convolution layers, linear attention — carries document 1
+    into document 2 regardless, and must not be trained on packed rows.
+    """
+    import logging
+
+    log = logging.getLogger(__name__)
+    net = getattr(model, "module", None) if type(model).__name__ == "DistributedDataParallel" else None
+    net = net or model
+    a, b = _PROBE_A, _PROBE_B
+    g = torch.Generator().manual_seed(0)
+    ids = torch.randint(100, 1000, (1, a + b), generator=g).to(device)
+    pos = torch.cat([torch.arange(a), torch.arange(b)]).unsqueeze(0).to(device)
+    seq_idx = torch.cat([torch.ones(a), torch.full((b,), 2)]).long().unsqueeze(0).to(device)
+    captured: list = []
+
+    def leaf(_mod, _inp, out):
+        out = out.detach().requires_grad_(True)
+        captured.append(out)
+        return out
+
+    handle = net.get_input_embeddings().register_forward_hook(leaf)
+    was_training = net.training
+    net.eval()
+    try:
+        mask = build_4d_attention_mask(seq_idx, dtype)
+        out = net(input_ids=ids, attention_mask=mask, position_ids=pos, use_cache=False).logits
+        loss = out[:, -b:].float().logsumexp(-1).sum()
+        (grad,) = torch.autograd.grad(loss, captured[0])
+    except Exception as e:
+        log.info(f"packed 4-D mask probe: {type(e).__name__}: {e}")
+        return False
+    finally:
+        handle.remove()
+        net.train(was_training)
+    cross = grad[0, :a].abs().max().item()
+    own = grad[0, a:].abs().max().item()
+    log.info(f"packed 4-D mask probe: max|d doc2 / d doc1| = {cross:.2e} (doc2 self {own:.2e})")
+    return cross == 0.0 and own > 0.0
+
+
 class _null:
     def __enter__(self):
         return self

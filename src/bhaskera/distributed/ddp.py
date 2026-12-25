@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 
+import torch
 import torch.nn as nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 
@@ -17,6 +18,48 @@ from bhaskera.introspect import ModelProfile
 from .activation_ckpt import apply_activation_checkpointing
 
 logger = logging.getLogger(__name__)
+
+
+def params_without_grad(model: nn.Module, profile: ModelProfile, device) -> list[str]:
+    """
+    Trainable tensors (per-expert MoE weights excluded) that get no gradient
+    from one tiny forward / backward — modules the forward never calls, e.g.
+    LoRA on a Linear whose parent reads ``.weight`` directly, or an
+    inference-only head. DDP's reducer waits for every parameter's gradient
+    and fails at the next step unless ``find_unused_parameters`` is on.
+
+    Leaves the global RNG streams and gradients as they were. Returns ``[]``
+    when the probe cannot run (the training loop reports such tensors after
+    the first step anyway).
+    """
+    expert = {id(p) for m in (getattr(profile, "expert_modules", None) or []) for p in m.parameters()}
+    named = [(n, p) for n, p in model.named_parameters() if p.requires_grad and id(p) not in expert]
+    if not named:
+        return []
+    emb = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
+    vocab = getattr(emb, "num_embeddings", None) or getattr(getattr(model, "config", None), "vocab_size", None)
+    if not vocab:
+        return []
+    was_training = model.training
+    devices = [device] if torch.device(device).type == "cuda" else []
+    try:
+        with torch.random.fork_rng(devices=devices):
+            g = torch.Generator().manual_seed(0)
+            ids = torch.randint(0, int(vocab), (1, 16), generator=g).to(device)
+            model.train()
+            out = model(input_ids=ids, attention_mask=torch.ones_like(ids), labels=ids)
+            logits = getattr(out, "logits", None)
+            loss = logits.float().mean() if logits is not None else getattr(out, "loss", None)
+            if loss is None:
+                return []
+            loss.backward()
+        return [n for n, p in named if p.grad is None]
+    except Exception as e:
+        logger.debug(f"DDP unused-parameter probe skipped: {type(e).__name__}: {e}")
+        return []
+    finally:
+        model.zero_grad(set_to_none=True)
+        model.train(was_training)
 
 
 def wrap_ddp(model: nn.Module, cfg, local_rank: int, profile: ModelProfile) -> nn.Module:
@@ -72,6 +115,20 @@ def wrap_ddp(model: nn.Module, cfg, local_rank: int, profile: ModelProfile) -> n
     # so AC's hook installation has already completed on the CPU/GPU
     # module before DDP snapshots the param graph.
     model = model.to(local_rank)
+
+    # Parameters that never get a gradient (structurally unused) make DDP
+    # fail at the second step; find them before wrapping.
+    if not find_unused:
+        unused = params_without_grad(model, profile, torch.device("cuda", local_rank)
+                                     if torch.cuda.is_available() else torch.device("cpu"))
+        if unused:
+            logger.warning(
+                f"DDP: {len(unused)} trainable tensors get no gradient (e.g. {unused[:3]}); "
+                f"enabling find_unused_parameters. The training loop lists them after step 1.")
+            find_unused = True
+            if static_graph:
+                logger.warning("DDP: disabling static_graph (incompatible with find_unused_parameters).")
+                static_graph = False
 
     wrapped = DDP(
         model,

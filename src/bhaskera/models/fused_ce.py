@@ -103,9 +103,11 @@ def fused_ce_blocker(model: nn.Module, cfg) -> Optional[str]:
     if not getattr(cfg.model, "fused_linear_ce", True):
         return "model.fused_linear_ce is false"
     head = find_head(model)
-    if type(head) is not nn.Linear:
+    # nn.Linear or a subclass that keeps nn.Linear's forward (e.g. Megatron-
+    # style ColumnParallelLinear stand-ins that only change extra_repr).
+    if not (isinstance(head, nn.Linear) and type(head).forward is nn.Linear.forward):
         return (f"output embedding is {type(head).__name__ if head is not None else None}, "
-                "not a plain nn.Linear")
+                "not an nn.Linear with the standard forward")
     config = getattr(_unwrap(model), "config", None)
     for attr in _LOGIT_POSTPROCESS_ATTRS:
         v = getattr(config, attr, None)

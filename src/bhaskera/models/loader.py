@@ -167,6 +167,80 @@ def _restore_buffer_precision(model: torch.nn.Module, name: str, under: list[str
     return fixed
 
 
+def _overrides_from_pretrained(model_config, trust_remote_code: bool) -> bool:
+    """True when the causal-LM class (or a base below PreTrainedModel) defines its own from_pretrained."""
+    klass = None
+    try:
+        ref = (getattr(model_config, "auto_map", None) or {}).get("AutoModelForCausalLM")
+        if trust_remote_code and ref:
+            from transformers.dynamic_module_utils import get_class_from_dynamic_module
+            klass = get_class_from_dynamic_module(ref, getattr(model_config, "_name_or_path", None))
+        else:
+            from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING
+            klass = MODEL_FOR_CAUSAL_LM_MAPPING[type(model_config)]
+    except Exception as e:
+        logger.debug(f"model class not resolved before loading: {e}")
+        return True                    # unknown: take the path that works for every class
+    from transformers import PreTrainedModel
+    for k in klass.__mro__:
+        if k is PreTrainedModel:
+            return False
+        if "from_pretrained" in k.__dict__:
+            return True
+    return False
+
+
+def _check_finite_weights(model: torch.nn.Module, name: str) -> None:
+    """Every floating parameter / buffer must be finite (one pass, per tensor)."""
+    bad = []
+    with torch.no_grad():
+        for k, t in list(model.named_parameters()) + list(model.named_buffers()):
+            if (isinstance(t, torch.Tensor) and t.is_floating_point() and t.device.type != "meta"
+                    and not bool(torch.isfinite(t).all())):
+                bad.append(k)
+    if bad:
+        raise RuntimeError(
+            f"{name}: {len(bad)} weights are non-finite after loading (e.g. {bad[:5]}) — missing "
+            "from the checkpoint and left uninitialised, or a corrupt checkpoint. Training would "
+            "produce NaN.")
+
+
+def _check_loading_info(model: torch.nn.Module, info: dict, name: str) -> None:
+    """
+    Report weights the checkpoint did not provide, and refuse to train on
+    garbage. A parameter missing from the checkpoint is whatever the model's
+    initialiser made of it; remote code written for older transformers often
+    initialises only the module types it knows, leaving custom parameters as
+    raw ``torch.empty`` memory (NaN/inf) that surfaces as a NaN loss hours
+    later. Only the missing tensors are scanned, so this costs nothing on a
+    complete checkpoint.
+    """
+    info = info or {}
+    missing = list(info.get("missing_keys") or [])
+    unexpected = list(info.get("unexpected_keys") or [])
+    mismatched = list(info.get("mismatched_keys") or [])
+    if unexpected:
+        logger.warning(f"{name}: {len(unexpected)} checkpoint tensors are not used by the model "
+                       f"(e.g. {unexpected[:3]})")
+    if mismatched:
+        logger.warning(f"{name}: {len(mismatched)} tensors had a different shape and were "
+                       f"re-initialised (e.g. {mismatched[:3]})")
+    if not missing:
+        return
+    logger.warning(f"{name}: {len(missing)} model tensors are not in the checkpoint and come from "
+                   f"the model's initialiser (e.g. {missing[:3]})")
+    tensors = dict(model.named_parameters())
+    tensors.update(dict(model.named_buffers()))
+    bad = [k for k in missing
+           if isinstance(tensors.get(k), torch.Tensor) and tensors[k].is_floating_point()
+           and tensors[k].device.type != "meta" and not bool(torch.isfinite(tensors[k]).all())]
+    if bad:
+        raise RuntimeError(
+            f"{name}: {len(bad)} tensors missing from the checkpoint were left non-finite by the "
+            f"model's initialiser (e.g. {bad[:5]}). Training would produce NaN. Use a checkpoint "
+            "that contains them, or a model class whose _init_weights covers them.")
+
+
 def build_model(cfg, device: torch.device) -> Tuple[torch.nn.Module, ModelProfile]:
     """
     Load model, introspect it, optionally apply LoRA.
@@ -224,13 +298,31 @@ def build_model(cfg, device: torch.device) -> Tuple[torch.nn.Module, ModelProfil
                 raise ValueError("QLoRA (model.quantization=qlora) is not compatible with FSDP2. "
                         "Set training.distributed.strategy: ddp, or disable quantization.")
             kwargs["quantization_config"] = quant_cfg
-        model = AutoModelForCausalLM.from_pretrained(
-            name, config=model_config, **kwargs
-        )
+        # Loading info (missing / unexpected keys) only when the class uses
+        # transformers' own from_pretrained: remote classes that override it
+        # often return just the model. Those get a full non-finite scan.
+        loading_info = None
+        if _overrides_from_pretrained(model_config, trust_remote_code):
+            model = AutoModelForCausalLM.from_pretrained(name, config=model_config, **kwargs)
+        else:
+            model, loading_info = AutoModelForCausalLM.from_pretrained(
+                name, config=model_config, output_loading_info=True, **kwargs
+            )
         if trust_remote_code:
             from .remote_compat import restore_nonpersistent_buffers
             restore_nonpersistent_buffers(model)
-        if device.type != "cpu":
+        # Checked only now: non-persistent buffers (RoPE inv_freq, ...) hold
+        # uninitialised memory until restored above — NaN on some ranks only.
+        if loading_info is None:
+            _check_finite_weights(model, name)
+        else:
+            _check_loading_info(model, loading_info, name)
+        # FSDP2 with CPU offload: keep the model in host memory; fully_shard
+        # moves one unit at a time to the GPU, shards it and offloads the
+        # shard, so the whole model never has to fit in GPU memory.
+        fsdp_offload = (str(cfg.training.distributed.strategy).lower() == "fsdp"
+                        and bool(getattr(cfg.training.distributed.fsdp, "cpu_offload", False)))
+        if device.type != "cpu" and not fsdp_offload:
             model = model.to(device)
 
     want_attn = getattr(cfg.model, "attn_impl", None)
@@ -242,6 +334,9 @@ def build_model(cfg, device: torch.device) -> Tuple[torch.nn.Module, ModelProfil
     profile = introspect_model(model)
     if profile.router_module_names and name not in _CUSTOM_REGISTRY:
         _restore_buffer_precision(model, name, profile.router_module_names)
+    if profile.router_module_names:
+        from .remote_compat import allow_training_of_eval_only_routers
+        allow_training_of_eval_only_routers(model, profile.router_module_names)
     if raw_dtype != "auto":
         profile.model_dtype = _DTYPE_MAP.get(raw_dtype, torch.bfloat16)
 
@@ -262,8 +357,10 @@ def build_model(cfg, device: torch.device) -> Tuple[torch.nn.Module, ModelProfil
     # After Liger so the probe sees final module classes; before LoRA so
     # PEFT never targets per-expert Linears that are about to be stacked.
     if profile.is_moe:
-        from .moe_fused import apply_fused_moe
+        from .moe_fused import apply_fused_moe, verify_expert_gradients
         apply_fused_moe(model, cfg, profile)
+        if profile.expert_modules:
+            verify_expert_gradients(model, profile)
     from .fused_ce import maybe_enable_fused_ce
     profile.fused_ce = maybe_enable_fused_ce(model, cfg)
 

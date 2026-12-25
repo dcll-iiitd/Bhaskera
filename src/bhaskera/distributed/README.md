@@ -35,6 +35,10 @@ Two helpers in the module guard against startup races:
 
 Uses the composable `torch.distributed._composable.fsdp.fully_shard` API (requires PyTorch ≥ 2.4). Raises `ImportError` with a clear message if FSDP2 is unavailable.
 
+### Identical weights before sharding
+
+`fully_shard` keeps each rank's slice of *its own* copy and never compares copies (DDP broadcasts rank 0's module at construction). `replicate_trainable_from_rank0` runs first: it fingerprints every trainable tensor (a strided sample) in one all-reduce and gives any tensor that differs across ranks rank 0's values, with a warning. Freshly initialised weights differ when ranks are seeded differently — under HSDP the replicas of a shard then train different models (found on EKA-1 LoRA: +0.01 loss). The Bhaskera worker seeds all ranks identically for the build, so this normally changes nothing.
+
 ### Three-pass sharding
 
 1. **Per-expert** — when `profile.is_moe` and `fsdp_cfg.shard_experts_individually` and `profile.expert_modules` is non-empty, each expert module is `fully_shard`-ed as its own unit. Off by default and not a communication saving: the expert loop calls nearly every expert each step, so this only turns one all-gather per layer into many small latency-bound ones. Fused experts (`models/moe_fused.py`) leave `expert_modules` empty, so this step is skipped for them.
@@ -45,7 +49,7 @@ Before pass 1, **fp32 units**: a small module whose checkpoint parameters are al
 
 After the root unit, **unused-parameter reduce-scatter**: while per-expert loops remain (`profile.expert_modules` non-empty) the root calls `set_reduce_scatter_unused_params(True)`. Each rank only has gradients for the experts its tokens reached; FSDP2 otherwise skips parameters without a gradient, so ranks would issue reduce-scatters of different sizes — misaligned collectives that hang or corrupt later all-gathers. This is the FSDP2 counterpart of DDP's forced `find_unused_parameters`.
 
-`fsdp.sharding_strategy`: `FULL_SHARD` (default, reshard after forward) or `SHARD_GRAD_OP` (ZeRO-2 style, `reshard_after_forward=False`). Sharding is 1-D over all ranks; hybrid (`HYBRID_SHARD`, shard within a node / replicate across nodes) is not implemented yet and falls back to `FULL_SHARD` with a warning.
+`fsdp.sharding_strategy`: `FULL_SHARD` (default; ZeRO-3, `reshard_after_forward=True`), `SHARD_GRAD_OP` (ZeRO-2, `reshard_after_forward=False`), `HYBRID_SHARD` / `HYBRID_SHARD_ZERO2` (2-D `(replicate, shard)` mesh from `build_mesh`: shard within groups of `fsdp.hybrid_shard_size` consecutive ranks — default `LOCAL_WORLD_SIZE`, one node — and replicate across groups, so all-gathers stay intra-node and only gradients cross nodes). `fsdp.cpu_offload` puts `CPUOffloadPolicy` on every unit: sharded parameters, gradients and optimizer state in pinned host memory, the optimizer step on the CPU; the loader then keeps the model in host memory (`fully_shard` moves one unit at a time to the GPU), `bhaskera-train` uses a `cpu:gloo,cuda:nccl` process group (gradient-norm collectives on CPU tensors), and export gathers offloaded shards over NCCL on the GPU (`serving.hf_weights._full`). Every unit of a model gets the same mesh and offload policy. `fsdp.shard_experts_individually` is refused while per-expert loops remain: FSDP2 all-gathers a unit when its module is called, and ranks routing to different experts would issue different all-gathers.
 
 `decoder_cls` is resolved by `_resolve_decoder_cls()`: explicit `fsdp.transformer_layer_cls` names win (back-compat); otherwise the class from the introspection profile is used.
 
@@ -65,7 +69,7 @@ If `fsdp_cfg.activation_checkpointing` is true, `apply_activation_checkpointing(
 
 ## `ddp.py` — DDP wrap
 
-MoE-aware. When `profile.is_moe` and `find_unused_parameters` is `False`, it is overridden to `True` and a warning is logged — expert routing means a different parameter subset is touched per forward pass.
+MoE-aware. When native experts remain and `find_unused_parameters` is `False`, it is overridden to `True` and a warning is logged — expert routing means a different parameter subset is touched per forward pass. Independently, `params_without_grad` runs a 16-token forward / backward probe before wrapping (RNG and gradients restored); trainable tensors that get no gradient (remote code bypassing LoRA, inference-only heads) also turn `find_unused_parameters` on — otherwise DDP's reducer fails at step 2.
 
 `static_graph` is set from `ddp_cfg.static_graph` but disabled (with warning) when `find_unused_parameters=True`, because DDP enforces their mutual exclusion. The effective `static_graph` value is stored on the wrapper as `_bhaskera_static_graph` so the training loop can detect it without re-reading the config (the loop skips grad-sync toggling under static graph).
 
@@ -122,7 +126,7 @@ Atomic write flow:
 
 ### `maybe_resume`
 
-Scans `save_dir` for `step_<N>/` directories with a `.complete` sentinel (partially written checkpoints are skipped), picks the highest step, loads model and optimizer state in-place via DCP, and reads the authoritative step from `meta.json`. Returns 0 when no valid checkpoint exists.
+Scans `save_dir` for `step_<N>/` directories with a `.complete` sentinel (partially written checkpoints are skipped), picks the highest step, loads model and optimizer state in-place via DCP, and reads the authoritative step from `meta.json`. Returns 0 when no valid checkpoint exists. Trainable tensors that never received a gradient have no optimizer state, which is valid: `_drop_unsaved_optimizer_state` resumes them without state (exactly as saved) and refuses *partial* state (a different optimizer). Per-rank RNG files load with `weights_only=True`. DCP reshards on load, so a checkpoint written under one FSDP variant resumes under another (1-D ↔ 2-D mesh, GPU ↔ host memory).
 
 ### `save_and_prune`
 

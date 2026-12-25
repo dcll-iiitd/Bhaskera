@@ -147,16 +147,56 @@ def honour_legacy_flags(model_config, trust_remote_code: bool) -> list[str]:
     return fixed
 
 
+def _skeleton_nonpersistent_buffers(model) -> dict:
+    """
+    Non-persistent buffers exactly as the model's own ``__init__`` computes
+    them: build the class from its config with parameters on the meta device
+    (no memory) and buffers real, under the model's dtype as default (what
+    transformers 4 did while building). Returns ``{qualified name: tensor}``,
+    or ``{}`` if the class cannot be built this way.
+    """
+    import copy
+
+    import torch
+    try:
+        from accelerate import init_empty_weights
+    except Exception:
+        return {}
+    dtype = getattr(model, "dtype", None)
+    prev = torch.get_default_dtype()
+    try:
+        if isinstance(dtype, torch.dtype) and dtype.is_floating_point:
+            torch.set_default_dtype(dtype)
+        with init_empty_weights(include_buffers=False):
+            skel = type(model)(copy.deepcopy(model.config))
+    except Exception as e:
+        logger.debug(f"buffer skeleton for {type(model).__name__} failed: {e}")
+        return {}
+    finally:
+        torch.set_default_dtype(prev)
+    out = {}
+    for mname, mod in skel.named_modules():
+        for b in getattr(mod, "_non_persistent_buffers_set", ()) or ():
+            t = mod._buffers.get(b)
+            if t is not None and t.device.type != "meta":
+                out[f"{mname}.{b}" if mname else b] = t
+    return out
+
+
 def restore_nonpersistent_buffers(model) -> int:
     """
     transformers 5 builds models on the meta device and loads only checkpoint
     tensors; non-persistent buffers (RoPE ``inv_freq`` and the like) are
-    recomputed by ``_init_weights``. Remote code written for 4.x overrides
-    ``_init_weights`` without delegating, so those buffers stay uninitialised
-    (garbage → NaN logits). Re-run transformers' *own* base initialiser on
-    the modules that own non-persistent buffers and no parameters of their
-    own — buffers only; loaded weights cannot be touched. Returns the number
-    of modules re-initialised.
+    recomputed by ``_init_weights`` — which knows transformers' own module
+    types only. Remote code (its own RoPE classes, or a 4.x ``_init_weights``
+    that does not delegate) is left with uninitialised memory: sometimes NaN,
+    sometimes finite garbage that silently corrupts attention.
+
+    Source of truth: the model's own constructor (``_skeleton_nonpersistent_buffers``),
+    copied by name. Fallback, for buffers the skeleton cannot provide:
+    transformers' base initialiser on modules that own non-persistent buffers
+    and no parameters. Loaded weights are never touched. Returns the number of
+    buffers set.
     """
     import torch
     try:
@@ -165,21 +205,127 @@ def restore_nonpersistent_buffers(model) -> int:
         return 0
     if not isinstance(model, PreTrainedModel):
         return 0
+    skel = _skeleton_nonpersistent_buffers(model)
     n = 0
-    for mod in model.modules():
-        if not getattr(mod, "_non_persistent_buffers_set", None):
+    for mname, mod in model.named_modules():
+        names = getattr(mod, "_non_persistent_buffers_set", None)
+        if not names:
             continue
-        if any(True for _ in mod.parameters(recurse=False)):
+        pending = []
+        for b in names:
+            cur = mod._buffers.get(b)
+            ref = skel.get(f"{mname}.{b}" if mname else b)
+            if cur is not None and ref is not None and ref.shape == cur.shape:
+                mod._buffers[b] = ref.to(device=cur.device)
+                n += 1
+            elif cur is not None:
+                pending.append(b)
+        if not pending or any(True for _ in mod.parameters(recurse=False)):
             continue
-        before = {k: b.clone() for k, b in mod.named_buffers(recurse=False) if b is not None}
+        before = {k: mod._buffers[k].clone() for k in pending}
         try:
             with torch.no_grad():
                 PreTrainedModel._init_weights(model, mod)
         except Exception as e:
             logger.debug(f"buffer re-init skipped for {type(mod).__name__}: {e}")
             continue
-        if any(not torch.equal(before[k], b) for k, b in mod.named_buffers(recurse=False) if k in before):
-            n += 1
+        n += sum(1 for k in pending if not torch.equal(before[k], mod._buffers[k]))
     if n:
-        logger.info(f"remote-code compat: recomputed non-persistent buffers of {n} modules")
+        logger.info(f"remote-code compat: recomputed {n} non-persistent buffers")
     return n
+
+
+# Modules whose forward does not depend on ``self.training``; a router built
+# only from these (plus its own parameters / buffers) computes the same thing
+# in train and eval mode.
+_MODE_INDEPENDENT = ("Linear", "Identity", "RMSNorm", "LayerNorm", "Embedding")
+
+
+def _mode_independent(module) -> bool:
+    import torch.nn as nn
+    for sub in module.modules():
+        if sub is module:
+            continue
+        if isinstance(sub, (nn.Dropout, nn.modules.batchnorm._BatchNorm)):
+            return False
+        if not any(type(sub).__name__.endswith(s) for s in _MODE_INDEPENDENT):
+            return False
+    return True
+
+
+def _router_probe_input(module):
+    import torch
+    w = getattr(module, "weight", None)
+    if not isinstance(w, torch.Tensor) or w.dim() != 2 or w.device.type == "meta":
+        return None
+    g = torch.Generator(device="cpu").manual_seed(0)
+    x = torch.randn(1, 4, int(w.shape[1]), generator=g)
+    return x.to(device=w.device, dtype=w.dtype)
+
+
+def allow_training_of_eval_only_routers(model, router_names: list[str]) -> list[str]:
+    """
+    Remote MoE code is often released for inference only: its router guards
+    the routing rule with ``assert not self.training`` (sigmoid scores with a
+    score-correction bias / group-limited top-k), although the computation is
+    the same in both modes and differentiable through the selected scores.
+
+    A router is run in eval mode during training only when that is verified
+    to change nothing but the guard: calling it in train mode fails, calling
+    it in eval mode succeeds on the same input, and it contains no module
+    whose forward depends on the mode (dropout, batch-norm, unknown classes).
+    Autograd is untouched — gradients still reach the router weight through
+    the scores it returns. Returns the names of the routers adapted.
+    """
+    import torch
+    named = dict(model.named_modules())
+    adapted: list[str] = []
+    for name in router_names:
+        mod = named.get(name)
+        if mod is None or getattr(mod, "_bhaskera_eval_only_router", False):
+            continue
+        x = _router_probe_input(mod)
+        if x is None or not _mode_independent(mod):
+            continue
+        was = mod.training
+        # Probing must leave no trace (some routers update load statistics).
+        saved = {k: b.detach().clone() for k, b in mod.named_buffers() if b is not None}
+        try:
+            mod.train(True)
+            with torch.no_grad():
+                mod(x)
+            continue                         # trains as released
+        except Exception as train_err:
+            try:
+                mod.train(False)
+                with torch.no_grad():
+                    mod(x)
+            except Exception:
+                continue                     # broken in both modes: not ours to fix
+            reason = f"{type(train_err).__name__}: {train_err}".strip()
+        finally:
+            mod.train(was)
+            with torch.no_grad():
+                for k, b in mod.named_buffers():
+                    if k in saved:
+                        b.copy_(saved[k])
+        orig = mod.forward
+
+        def _forward(*args, __orig=orig, __mod=mod, **kwargs):
+            mode = __mod.training
+            __mod.training = False
+            try:
+                return __orig(*args, **kwargs)
+            finally:
+                __mod.training = mode
+
+        mod.forward = _forward
+        mod._bhaskera_eval_only_router = True
+        adapted.append(name)
+        if len(adapted) == 1:
+            logger.info(f"remote-code compat: router {type(mod).__name__} refuses train mode "
+                        f"({reason[:80] or 'assertion'}); it has no mode-dependent parts, so it "
+                        "runs in eval mode during training (gradients unchanged)")
+    if adapted:
+        logger.info(f"remote-code compat: {len(adapted)} eval-only routers enabled for training")
+    return adapted

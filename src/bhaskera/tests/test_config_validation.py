@@ -31,9 +31,10 @@ def test_every_shipped_training_config_is_valid(path, monkeypatch):
 
 @pytest.mark.parametrize("sections, needle", [
     ({"model": {"dtype": "float16"}}, "loss scaling"),
-    ({"training": {"distributed": {"strategy": "fsdp", "fsdp": {"sharding_strategy": "HYBRID_SHARD"}}}},
-     "HYBRID_SHARD"),
-    ({"training": {"distributed": {"strategy": "fsdp", "fsdp": {"cpu_offload": True}}}}, "cpu_offload"),
+    ({"training": {"distributed": {"strategy": "fsdp", "fsdp": {"sharding_strategy": "HYBRID"}}}},
+     "sharding_strategy"),
+    ({"training": {"distributed": {"strategy": "fsdp", "fsdp": {"hybrid_shard_size": -1}}}},
+     "hybrid_shard_size"),
     ({"training": {"distributed": {"strategy": "fsdp", "fsdp": {"reduce_dtype": "float16"}}}}, "reduce_dtype"),
     ({"training": {"distributed": {"strategy": "deepspeed"}}}, "strategy"),
     ({"model": {"quantization": "qlora"}, "lora": {"enabled": True}}, "qlora"),
@@ -41,11 +42,21 @@ def test_every_shipped_training_config_is_valid(path, monkeypatch):
     ({"data": {"name": "local"}}, "train_path"),
     ({"moe": {"expert_backend": "magic"}}, "expert_backend"),
     ({"training": {"grad_accum": 0}}, "grad_accum"),
+    ({"training": {"max_steps": 40, "warmup_steps": 100}}, "warmup_steps"),
     ({"checkpoint": {"save_interval_unit": "minutes"}}, "save_interval_unit"),
 ])
 def test_unsupported_settings_fail_before_launch(sections, needle):
     with pytest.raises(ConfigError, match=needle):
         validate_config(_cfg(**sections))
+
+
+@pytest.mark.parametrize("fsdp", [
+    {"sharding_strategy": "HYBRID_SHARD"}, {"sharding_strategy": "HYBRID_SHARD_ZERO2"},
+    {"sharding_strategy": "SHARD_GRAD_OP", "cpu_offload": True},
+    {"sharding_strategy": "HYBRID_SHARD", "hybrid_shard_size": 4, "cpu_offload": True},
+])
+def test_every_fsdp_variant_is_accepted(fsdp):
+    validate_config(_cfg(training={"distributed": {"strategy": "fsdp", "fsdp": fsdp}}))
 
 
 def test_reduce_dtype_default_and_auto_resolution():

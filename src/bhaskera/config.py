@@ -167,10 +167,17 @@ class FSDPConfig:
     reduce_dtype: str = "float32"
     buffer_dtype: str = "bfloat16"
     activation_checkpointing: bool = True
+    # Parameters, gradients and optimizer state live in host memory; each
+    # layer is copied to the GPU for its forward / backward, and the
+    # optimizer step runs on the CPU. For models whose sharded state does not
+    # fit in GPU memory; much slower than keeping it on the GPU.
     cpu_offload: bool = False
-    # Off by default: one FSDP unit per expert means one tiny all-gather
-    # per expert per layer, which is latency-bound. Ignored when experts
-    # are fused (there are no per-expert modules left to wrap).
+    # HYBRID_SHARD / HYBRID_SHARD_ZERO2: shard within groups of this many
+    # GPUs, replicate across groups (0 = GPUs per node).
+    hybrid_shard_size: int = 0
+    # Refused at wrap time when per-expert loops remain: FSDP2 all-gathers a
+    # unit when called, and ranks routing to different experts would issue
+    # different all-gathers. No effect with fused experts (no per-expert modules).
     shard_experts_individually: bool = False
 
 
@@ -410,6 +417,7 @@ def _dict_to_config(raw: dict) -> Config:
                     buffer_dtype=fsdp_raw.get("buffer_dtype", "bfloat16"),
                     activation_checkpointing=bool(fsdp_raw.get("activation_checkpointing", True)),
                     cpu_offload=bool(fsdp_raw.get("cpu_offload", False)),
+                    hybrid_shard_size=int(fsdp_raw.get("hybrid_shard_size", 0)),
                     shard_experts_individually=bool(
                         fsdp_raw.get("shard_experts_individually", False)
                     ),
@@ -539,7 +547,8 @@ def _liger_mode(v) -> Union[bool, str]:
     raise ValueError(f"model.use_liger_kernel must be true, false or auto (got {v!r})")
 
 
-_FSDP_STRATEGIES = ("FULL_SHARD", "ZERO3", "SHARD_GRAD_OP", "ZERO2")
+_FSDP_STRATEGIES = ("FULL_SHARD", "ZERO3", "SHARD_GRAD_OP", "ZERO2",
+                    "HYBRID_SHARD", "HYBRID_SHARD_ZERO2")
 _EXPERT_BACKENDS = ("auto", "grouped_mm", "loop", "native")
 _PRECISIONS = ("bfloat16", "float32", "auto")
 
@@ -569,10 +578,11 @@ def validate_config(cfg: "Config") -> None:
     if strategy == "fsdp":
         f = dist.fsdp
         if str(f.sharding_strategy).upper() not in _FSDP_STRATEGIES:
-            errs.append(f"training.distributed.fsdp.sharding_strategy={f.sharding_strategy!r} is not "
-                        f"implemented (no hybrid / 2-D mesh); use one of {list(_FSDP_STRATEGIES)}")
-        if f.cpu_offload:
-            errs.append("training.distributed.fsdp.cpu_offload: true is not implemented; remove it")
+            errs.append(f"training.distributed.fsdp.sharding_strategy={f.sharding_strategy!r}: "
+                        f"use one of {list(_FSDP_STRATEGIES)}")
+        if int(f.hybrid_shard_size) < 0:
+            errs.append(f"training.distributed.fsdp.hybrid_shard_size must be >= 0 (0 = GPUs per "
+                        f"node), got {f.hybrid_shard_size}")
         for key in ("param_dtype", "reduce_dtype", "buffer_dtype"):
             v = str(getattr(f, key))
             if v not in _PRECISIONS:
@@ -589,6 +599,9 @@ def validate_config(cfg: "Config") -> None:
             errs.append(f"training.{key} must be >= 1 (got {getattr(t, key)})")
     if int(t.warmup_steps) < 0:
         errs.append("training.warmup_steps must be >= 0")
+    elif int(t.warmup_steps) > int(t.max_steps) >= 1:
+        errs.append(f"training.warmup_steps ({t.warmup_steps}) > training.max_steps ({t.max_steps}): "
+                    "the learning rate would never reach training.lr. Lower warmup_steps.")
     if int(t.max_grad_skip_steps) < 1:
         errs.append("training.max_grad_skip_steps must be >= 1")
 

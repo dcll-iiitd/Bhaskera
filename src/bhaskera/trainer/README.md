@@ -11,6 +11,7 @@ trainer/
 ├── optimizer_registry.py # @register_optimizer
 ├── precision.py          # autocast dtype for the DDP path
 ├── eval_lifecycle.py     # pause training for evaluation: free memory, offload optimizer, resume data position
+├── stop.py               # graceful stop: SIGTERM / SIGUSR1 / STOP file → checkpoint at a step boundary, exit 75
 └── checkpointing.py      # save_and_prune / maybe_resume (DCP, see distributed/)
 ```
 
@@ -34,6 +35,7 @@ train(model=..., dataset=..., val_dataset=None, cfg=cfg, profile=profile,
 - **Packed rows** are flattened to one varlen row with `cu_seqlens` (see *Packing*).
 - **Loss**: with the fused CE head the model is called with `labels=None` and returns the scalar CE; otherwise HF's loss. The logged `loss` is pure cross-entropy.
 - **MoE aux loss**: router logits captured by forward hooks on the detected routers (no `output_router_logits`, which makes many models compute their own aux loss). Switch-style load-balancing loss, added once with `moe.aux_loss_weight`.
+- **First step**: trainable tensors that received no gradient on any rank are reported once (`_report_params_without_grad`, collective) — typically remote code that reads a Linear's `.weight` directly (LoRA there is bypassed) or an inference-only head.
 - **Gradient clipping**: `clip_grad_norm_` (FSDP2 DTensor norm reduced with `full_tensor()` before logging — torch ≤ 2.9 returns it still partial). Non-finite norm → step skipped and logged.
 - **Logging** (rank 0): `loss lr grad_norm [aux] tok/s [pad] peak_mem`, plus tracker metrics, system stats and expert utilisation at their cadences.
 - **Checkpoint / validation / benchmarks** triggers are evaluated together so a due checkpoint folds into an evaluation pause.
@@ -64,4 +66,8 @@ train(model=..., dataset=..., val_dataset=None, cfg=cfg, profile=profile,
 
 ## `eval_lifecycle.py`
 
-`pause_for_evaluation()` frees training-only allocations (iterator, prefetch, optionally optimizer state to CPU — `evaluation.offload_optimizer`), runs validation / benchmarks on the same wrapped model, restores state and resumes the data stream at the same position.
+`pause_for_evaluation()` frees training-only allocations (iterator, prefetch, optionally optimizer state to CPU — `evaluation.offload_optimizer`), runs validation / benchmarks on the same wrapped model, restores state and resumes the data stream at the same position. The rebuilt iterator must replay the training iterator exactly (same shuffle seed, buffer, `drop_last`), so both are built from one function, `train_iter_kwargs(cfg, rank, device)`; any difference would drain *other* rows and silently repeat / drop data for the rest of the epoch.
+
+## `stop.py` — graceful stop
+
+A stop request — `SIGTERM` / `SIGUSR1` (SLURM sends `USR1` 10 min before the time limit via `scripts/submit.sh`) or a file named `STOP` in `checkpoint.save_dir` — is acted on at the next step boundary by **all ranks together**: `stop_requested()` all-reduces (MAX) the flag every step. The loop then writes a checkpoint, renames `STOP` to `STOP.consumed-step<N>`, writes a `STOPPED` marker and returns; `bhaskera-train` exits with code **75** (`EXIT_STOPPED`, "temporary failure") so a scheduler can requeue. The next run resumes from that checkpoint and reproduces the uninterrupted run (`tests/test_graceful_stop.py`).

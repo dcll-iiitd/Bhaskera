@@ -67,7 +67,17 @@ class _Group:
 def _full(t: torch.Tensor) -> torch.Tensor:
     t = t.detach()
     full = getattr(t, "full_tensor", None)
-    return full() if callable(full) else t
+    if not callable(full):
+        return t
+    # FSDP2 CPU offload: the shard lives in host memory. Gather on the GPU
+    # over NCCL (the CPU backend would carry the whole model through gloo);
+    # the result is on the GPU, like every other tensor of the stream.
+    if t.device.type == "cpu" and t.device_mesh.device_type == "cuda" and torch.cuda.is_available():
+        from torch.distributed.tensor import DTensor
+        dev = torch.device("cuda", torch.cuda.current_device())
+        t = DTensor.from_local(t.to_local().to(dev), t.device_mesh, t.placements,
+                               shape=t.shape, stride=t.stride(), run_check=False)
+    return t.full_tensor()
 
 
 def _clean(name: str) -> str:

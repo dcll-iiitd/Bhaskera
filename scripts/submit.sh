@@ -19,6 +19,9 @@
 #SBATCH --time=24:00:00
 #SBATCH --output=logs/bhaskera_%j.out
 #SBATCH --error=logs/bhaskera_%j.err
+# Graceful stop: USR1 to this script 10 min before the time limit makes
+# training checkpoint and exit with code 75 (see "Graceful stop" below).
+#SBATCH --signal=B:USR1@600
 # Partition / account / QoS are site-specific: add e.g.
 #   sbatch --partition=<name> --account=<name> scripts/submit.sh ...
 
@@ -100,6 +103,34 @@ echo "  GPUs/node  : $GPUS_PER_NODE   total: $WORKER_COUNT"
 echo "  Ray address: $RAY_ADDRESS"
 echo "========================================================"
 
+# =============================================================================
+# Graceful stop — USR1 (--signal above, or `scancel --signal=B:USR1 <job>`) and
+# TERM (preemption / scancel) create <checkpoint.save_dir>/STOP; training
+# saves a checkpoint after its current step and exits with code 75. Rerun the
+# same command (or add --requeue) to resume. TERM leaves only SLURM's
+# KillWait (often 30 s) to save, so prefer the USR1 warning.
+# =============================================================================
+config_arg=""
+for ((i = 1; i <= $#; i++)); do
+    a="${!i}"
+    if [[ "$a" == --config=* ]]; then config_arg="${a#--config=}"
+    elif [[ "$a" == --config ]]; then j=$((i + 1)); config_arg="${!j}"; fi
+done
+SAVE_DIR=$(python -c "import sys; from bhaskera.config import load_config; print(load_config(sys.argv[1]).checkpoint.save_dir)" "$config_arg")
+request_stop() {
+    echo "[bhaskera] $1 received: training will checkpoint after its current step and stop"
+    if [[ "$SAVE_DIR" == *"://"* ]]; then
+        echo "[bhaskera] checkpoint.save_dir is a URI ($SAVE_DIR): no STOP file possible" >&2
+    else
+        mkdir -p "$SAVE_DIR" && touch "$SAVE_DIR/STOP"
+    fi
+}
+trap 'request_stop USR1' USR1
+trap 'request_stop TERM' TERM
+
+# Background + wait: bash runs traps only between commands, and `wait`
+# returns early (status > 128) when a trapped signal arrives.
+set +e
 srun --nodes="$SLURM_JOB_NUM_NODES" --ntasks="$SLURM_JOB_NUM_NODES" \
     ray symmetric-run \
         --address "$RAY_ADDRESS" \
@@ -108,4 +139,10 @@ srun --nodes="$SLURM_JOB_NUM_NODES" --ntasks="$SLURM_JOB_NUM_NODES" \
         --num-gpus="$GPUS_PER_NODE" \
         --metrics-export-port=8080 \
         -- \
-        python -m bhaskera.launcher.train "${EXTRA_ARGS[@]}"
+        python -m bhaskera.launcher.train "${EXTRA_ARGS[@]}" &
+srun_pid=$!
+while true; do
+    wait "$srun_pid"; rc=$?
+    kill -0 "$srun_pid" 2>/dev/null || break
+done
+exit "$rc"

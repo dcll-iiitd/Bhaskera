@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import types
 
+import pytest
 import torch
 import torch.nn as nn
 
@@ -98,3 +99,78 @@ def test_collector_keeps_the_experts_a_tuple_router_selected():
     out = col.as_output()
     assert torch.equal(out.router_indices[0], idx)
     assert extract_aux_loss(out, prof) is not None
+
+
+class _TopKOnlyRouter(nn.Module):
+    """Sigmoid router with a score-correction bias that returns only (ids, weights)."""
+
+    def __init__(self, inference_only: bool = False):
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(E, 4) * 0.1)
+        self.register_buffer("bias", torch.zeros(E))
+        self.inference_only = inference_only
+
+    def forward(self, x):
+        if self.inference_only:
+            assert not self.training                 # released for inference only
+        scores = torch.sigmoid(x.reshape(-1, x.shape[-1]) @ self.weight.t())
+        idx = (scores + self.bias).topk(K, dim=-1).indices
+        w = scores.gather(1, idx)
+        return idx, w / w.sum(-1, keepdim=True)
+
+
+class _RouterBlock(nn.Module):
+    def __init__(self, router):
+        super().__init__()
+        self.router = router
+
+    def forward(self, x):
+        return self.router(x)
+
+
+def test_collector_captures_topk_only_routers():
+    # Routers with no full logits used to be dropped by the hook (it wanted a
+    # [.., num_experts] tensor), so the aux loss was silently zero for them.
+    model, prof = _RouterBlock(_TopKOnlyRouter()), _profile()
+    col = RouterLogitsCollector(model, prof)
+    with col.capture():
+        idx, w = model(torch.randn(T, 4))
+    out = col.as_output()
+    assert torch.equal(out.router_indices[0], idx)
+    loss = extract_aux_loss(out, prof)
+    assert loss is not None and torch.isfinite(loss)
+    loss.backward()
+    assert model.router.weight.grad is not None and model.router.weight.grad.abs().sum() > 0
+
+
+def test_eval_only_router_trains_with_unchanged_outputs_and_gradients():
+    from bhaskera.models.remote_compat import allow_training_of_eval_only_routers
+
+    torch.manual_seed(0)
+    model = _RouterBlock(_TopKOnlyRouter(inference_only=True))
+    ref = _RouterBlock(_TopKOnlyRouter())
+    ref.load_state_dict(model.state_dict())
+    model.train()
+    x = torch.randn(T, 4)
+    with pytest.raises(AssertionError):                     # refuses train mode as released
+        model(x)
+
+    assert allow_training_of_eval_only_routers(model, ["router"]) == ["router"]
+    assert model.training and model.router.training          # module mode is untouched
+    idx, w = model(x)
+    ridx, rw = ref(x)
+    assert torch.equal(idx, ridx) and torch.allclose(w, rw)
+    w.sum().backward()
+    rw.sum().backward()
+    assert torch.allclose(model.router.weight.grad, ref.router.weight.grad)
+    # Idempotent, and routers that already train are left alone.
+    assert allow_training_of_eval_only_routers(model, ["router"]) == []
+    assert allow_training_of_eval_only_routers(ref, ["router"]) == []
+
+
+def test_eval_only_router_with_dropout_is_not_adapted():
+    from bhaskera.models.remote_compat import allow_training_of_eval_only_routers
+
+    router = _TopKOnlyRouter(inference_only=True)
+    router.drop = nn.Dropout(0.1)                  # train/eval differ: forcing eval would change it
+    assert allow_training_of_eval_only_routers(_RouterBlock(router), ["router"]) == []

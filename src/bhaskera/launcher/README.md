@@ -27,8 +27,10 @@ Unified CLI and Ray Train driver. Flow:
 4. Build a `MonitoringContext` from `cfg.monitoring`.
 5. Initialise Ray through `ray_utils.start_or_join_ray` — joins `$RAY_ADDRESS` when set (multi-node / SLURM; Ray token authentication handled), otherwise starts a **private** Ray instance sized to the local GPUs. It never attaches to, stops or kills other Ray processes on the machine, moves the dashboard / metrics port to a free one if the configured port is taken, and exports its own address so Ray Train's helper processes join it. `bhaskera-tokenize` and `bhaskera-diag` use the same helper.
 6. Resolve `world_size` via `_count_gpus()` (see below) and build the Ray dataset.
-7. Construct a `TorchTrainer` with `worker_fn` as the per-worker entry, `cfg.as_dict()` as `train_loop_config`, and `ScalingConfig(num_workers=N, use_gpu=True, resources_per_worker={"GPU": 1})`.
+7. Construct a `TorchTrainer` with `worker_fn` as the per-worker entry, `cfg.as_dict()` as `train_loop_config`, and `ScalingConfig(num_workers=N, use_gpu=True, resources_per_worker={"GPU": 1})`. With `fsdp.cpu_offload` the process group is `cpu:gloo,cuda:nccl` (`TorchConfig`), because offloaded gradients are reduced on CPU tensors. `checkpoint.keep_last_n: 0` ("keep all") is passed to Ray as `num_to_keep=None`.
 8. `trainer.fit()` and log the best checkpoints.
+
+Exit codes: `0` finished, `75` stopped gracefully with a resumable checkpoint (see `trainer/README.md` § `stop.py`), non-zero otherwise. `config.validate_config` runs before Ray starts, so unsupported settings fail in seconds.
 
 `_count_gpus()` resolves the true GPU count. Priority:
 
@@ -43,10 +45,10 @@ Raises `RuntimeError` with a SLURM-specific hint when neither yields a positive 
 
 1. Re-hydrates the config via `Config.from_dict(cfg_dict)`.
 2. Reads rank info from `ray.train.get_context()` (`local_rank`, `world_rank`, `world_size`).
-3. Sets the CUDA device and seeds RNGs (`_seed_everything` adds the rank to `cfg.training.seed`; enables deterministic algorithms when `cfg.training.deterministic`).
+3. Sets the CUDA device and seeds RNGs with `cfg.training.seed` — **the same seed on every rank** while the model is built, so freshly initialised weights (LoRA matrices, new heads) are identical everywhere; FSDP2 shards each rank's own copy and never compares them. Per-rank seeds (`seed + rank`, for dropout and data) start after step 6. Enables deterministic algorithms when `cfg.training.deterministic`.
 4. Pulls the training dataset shard from Ray Train.
 5. Calls `build_model(cfg, device)` — `device="cpu"` under FSDP (the wrap step migrates), CUDA device under DDP.
-6. Calls `wrap_model(model, cfg, local_rank, profile)` to apply FSDP2 or DDP.
+6. Calls `wrap_model(model, cfg, local_rank, profile)` to apply FSDP2 or DDP, then re-seeds per rank.
 7. Builds a logger via `build_logger(cfg, rank, world_size)`.
 8. Hands off to `bhaskera.trainer.train(...)`.
 

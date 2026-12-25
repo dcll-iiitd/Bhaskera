@@ -44,6 +44,60 @@ from bhaskera.introspect import ModelProfile
 from bhaskera.utils import ThroughputTracker
 from bhaskera.utils.system_stats import system_stats, cuda_memory_stats
 from .checkpointing import maybe_resume, save_and_prune
+from .stop import (
+    clear_stopped_marker,
+    install_signal_handlers,
+    mark_stopped,
+    reset_stop_signal,
+    stop_requested,
+)
+
+# Set when the loop stopped early on request (trainer/stop.py); train() then
+# skips the end-of-training export and returns.
+_STOP_STATE = {"stopped": False}
+_GRAD_COVERAGE = {"checked": False}
+
+
+def _report_params_without_grad(model, profile, rank: int, device=None) -> list[str]:
+    """
+    After the first backward, name the trainable tensors that received no
+    gradient on any rank, and warn. Collective: call on every rank.
+
+    A trainable tensor without a gradient is never updated. The usual causes
+    are structural, so they persist for the whole run: remote code that reads
+    a Linear's ``.weight`` directly instead of calling it (LoRA on that Linear
+    is bypassed), or a head used only at inference (e.g. multi-token
+    prediction). Per-expert MoE weights are left out — an expert that gets no
+    tokens in one step is not dead.
+    """
+    expert_params = {id(p) for m in (getattr(profile, "expert_modules", None) or [])
+                     for p in m.parameters()}
+    named = [(n, p) for n, p in model.named_parameters()
+             if p.requires_grad and id(p) not in expert_params]
+    if not named:
+        return []
+    # The training device, not a parameter's: under FSDP CPU offload the
+    # parameters live in host memory, but the collective runs over NCCL.
+    has = torch.tensor([p.grad is not None for _, p in named], dtype=torch.float32,
+                       device=device if device is not None else next(iter(model.parameters())).device)
+    if dist.is_available() and dist.is_initialized():
+        dist.all_reduce(has, op=dist.ReduceOp.MAX)
+    dead = [n for (n, _), h in zip(named, has.tolist()) if h == 0]
+    if dead and rank == 0:
+        import re as _re
+        from collections import Counter
+        groups = Counter(_re.sub(r"\.\d+\.", ".N.", n) for n in dead)
+        dead_numel = sum(p.numel() for n, p in named if n in set(dead))
+        total = sum(p.numel() for _, p in named)
+        listing = "\n".join(f"  {c:4d} × {g}" for g, c in groups.most_common(20))
+        logger.warning(
+            f"{len(dead)} of {len(named)} trainable tensors ({dead_numel / max(total, 1):.1%} of "
+            f"trainable parameters) received no gradient in the first step and will not be "
+            f"trained:\n{listing}\nTypical causes: the model's code reads these modules' weights "
+            f"directly instead of calling them (LoRA there is bypassed — exclude them via "
+            f"lora.target_modules), or they belong to a part of the model the training forward "
+            f"does not run (e.g. an inference-only head).")
+    return dead
 from .eval_lifecycle import (
     DatasetCursor,
     EvaluationLifecycle,
@@ -51,6 +105,7 @@ from .eval_lifecycle import (
     cursor_from_checkpoint_metadata,
     cursor_to_checkpoint_metadata,
     _skip_torch_batches,
+    train_iter_kwargs,
 )
 from .moe import (
     RouterLogitsCollector,
@@ -60,8 +115,6 @@ from .moe import (
 )
 from .optim import build_optimizer, build_scheduler
 from .precision import resolve_autocast_dtype
-from bhaskera.evaluation import Evaluator
-
 logger = logging.getLogger(__name__)
 
 
@@ -265,10 +318,19 @@ def train(
     optimizer = build_optimizer(model, train_cfg)
     scheduler = build_scheduler(optimizer, train_cfg)
 
-    # Instantiate the Evaluator Orchestrator
+    # Instantiate the Evaluator Orchestrator. Imported here: bhaskera.evaluation
+    # imports trainer.eval_lifecycle, so a module-level import is circular.
+    from bhaskera.evaluation import Evaluator
     evaluator = Evaluator(cfg, model, profile, rank, world_size)
 
     model.train()
+
+    # Graceful stop (trainer/stop.py): signals where possible, STOP file always.
+    _STOP_STATE["stopped"] = False
+    _GRAD_COVERAGE["checked"] = False
+    reset_stop_signal()
+    install_signal_handlers()
+    clear_stopped_marker(ckpt_cfg.save_dir, rank)
 
     step = 0
     _resume_meta: dict = {}
@@ -339,8 +401,13 @@ def train(
         # applies to the first epoch after resume.
         _samples_consumed = 0
         _tokens_consumed  = 0
-        if step >= train_cfg.max_steps:
+        if step >= train_cfg.max_steps or _STOP_STATE["stopped"]:
             break
+
+    if _STOP_STATE["stopped"]:
+        if tracker:
+            tracker.finish()
+        return
 
     if getattr(ckpt_cfg, "export_hf", False):
         # Collective (FSDP all-gathers): every rank calls, rank 0 writes.
@@ -362,22 +429,31 @@ def train(
 # Single epoch
 # ---------------------------------------------------------------------------
 
-def _resolve_packed_mode(model, cfg, device) -> str:
+def _resolve_packed_mode(model, cfg, device, profile=None) -> str:
     """Pick (and verify) how packed documents are kept apart in attention."""
     # What the model actually runs, not what was requested (they can differ).
     attn = str(getattr(getattr(model, "config", None), "_attn_implementation", None)
                or getattr(cfg.model, "attn_impl", "") or "").lower()
     if not attn.startswith("flash"):
-        logger.info("Packing: attn_impl is not flash-attention — using the 4-D block-diagonal mask "
-                    "(O(seq_len^2) memory; prefer flash_attention_2 for long context)")
+        from bhaskera.trainer.packing import verify_mask4d_isolation
+        if not verify_mask4d_isolation(model, device, resolve_autocast_dtype(cfg, profile)):
+            raise RuntimeError(
+                "data.pack_sequences: documents packed into one row are not isolated in this model "
+                "even with a block-diagonal attention mask (the probe found a gradient from one "
+                "document to the other). Models that mix tokens outside attention — state-space "
+                "(Mamba) or convolution layers, linear attention — cannot be trained on packed rows. "
+                "Set data.pack_sequences: false.")
+        logger.info("Packing: attn_impl is not flash-attention — using the 4-D block-diagonal mask, "
+                    "isolation verified (O(seq_len^2) memory; prefer flash_attention_2 for long context)")
         return "mask4d"
     from bhaskera.trainer.packing import verify_packed_attention
     mode = verify_packed_attention(model, device)
     if mode is None:
         raise RuntimeError(
             "data.pack_sequences with flash-attention: this model does not keep packed "
-            "documents isolated under varlen attention (probe failed), and FA2 cannot take "
-            "the 4-D block mask. Use model.attn_impl: sdpa, or disable pack_sequences.")
+            "documents isolated under varlen attention (probe failed). Try model.attn_impl: sdpa "
+            "(the 4-D block-mask path is verified the same way), or set data.pack_sequences: false "
+            "— models with state-space / convolution layers cannot be packed at all.")
     logger.info(f"Packing: padding-free varlen flash-attention verified (mode={mode}); "
                 "packed rows are flattened, no attention mask is built")
     return mode
@@ -441,7 +517,7 @@ def _run_epoch(
     if getattr(cfg.data, "pack_sequences", False):
         packed_mode = getattr(model, "_bhaskera_packed_mode", None)
         if packed_mode is None:
-            packed_mode = _resolve_packed_mode(model, cfg, device)
+            packed_mode = _resolve_packed_mode(model, cfg, device, profile)
             model._bhaskera_packed_mode = packed_mode
 
     metrics_cfg = getattr(getattr(cfg, "monitoring", None), "metrics", None)
@@ -453,24 +529,7 @@ def _run_epoch(
     # On checkpoint resume, fast-forward the iterator past already-consumed
     # samples using dataset.skip(n). This is O(num_parquet_files), not
     # O(samples_consumed), so it is cheap even for large positions.
-    _loader_kwargs = dict(
-        batch_size=train_cfg.batch_size,
-        local_shuffle_buffer_size=max(
-            train_cfg.batch_size * cfg.data.local_shuffle_buffer_multiplier,
-            1000
-        ),
-        local_shuffle_seed=train_cfg.seed + rank,
-        prefetch_batches=cfg.data.prefetch_batches,
-        drop_last=True,
-        dtypes={
-            "input_ids": torch.long,
-            "attention_mask": torch.long,
-            "labels": torch.long,
-            "position_ids": torch.long,
-            "seq_idx": torch.long,
-        },
-        device=device,
-    )
+    _loader_kwargs = train_iter_kwargs(cfg, rank, device)
 
     if samples_consumed > 0 and ray_dataset_shard is not None:
         if rank == 0:
@@ -704,6 +763,9 @@ def _run_epoch(
                 throughput.reset_step_clock()
             continue
 
+        if not _GRAD_COVERAGE["checked"]:
+            _GRAD_COVERAGE["checked"] = True
+            _report_params_without_grad(model, profile, rank, device)
         optimizer.step()
         scheduler.step()
         optimizer.zero_grad(set_to_none=True)
@@ -738,10 +800,10 @@ def _run_epoch(
         # if a checkpoint and an evaluation are due on the same step, we
         # fold the checkpoint save into the evaluation window below
         # instead of running two separate save/barrier cycles.
-        _needs_ckpt = (
-            ckpt_cfg.enabled
-            and ckpt_cfg.save_interval_unit == "steps"
-            and step % ckpt_cfg.save_interval == 0
+        _stop_now = stop_requested(ckpt_cfg.save_dir, rank, device, world_size)
+        _needs_ckpt = ckpt_cfg.enabled and (
+            _stop_now
+            or (ckpt_cfg.save_interval_unit == "steps" and step % ckpt_cfg.save_interval == 0)
         )
         _needs_val   = evaluator.should_run_validation(step)
         _needs_bench = evaluator.should_run_benchmark(step)
@@ -842,6 +904,7 @@ def _run_epoch(
                 ray_dataset_shard=ray_dataset_shard,
                 rank=rank,
                 offload_optimizer=_offload,
+                iter_kwargs=_loader_kwargs,
             )
             with _lifecycle.run(loader_iter=loader_iter, loader=loader):
                 # Inside this block:
@@ -919,6 +982,11 @@ def _run_epoch(
                 avg_loss=_avg_loss_for_ckpt,
             )
             _ckpt_done_this_step = True
+
+        if _stop_now:
+            mark_stopped(ckpt_cfg.save_dir, rank, step, checkpointed=_ckpt_done_this_step)
+            _STOP_STATE["stopped"] = True
+            return step, best_ckpts, _step_samples_consumed, _step_tokens_consumed
 
         # Clock protection: Reset throughput step timers if a checkpoint
         # save and/or evaluation halted execution so that wall-time is not

@@ -75,6 +75,24 @@ def _enable_token_auth_if_available() -> None:
         logger.info("Ray auth token found — joining with token authentication")
 
 
+# Ray puts AF_UNIX sockets under <temp>/ray/session_<date>_<time>_<us>_<pid>/sockets/;
+# the kernel caps such paths at 107 bytes. The suffix below is the longest
+# socket Ray creates there (dashboard module sockets).
+_RAY_SOCKET_SUFFIX = "/ray/session_2000-01-01_00-00-00_000000_4194304/sockets/dash_MetricsHead"
+_AF_UNIX_MAX = 107
+
+
+def _warn_if_socket_paths_too_long() -> None:
+    import tempfile
+    tmp = os.environ.get("RAY_TMPDIR") or tempfile.gettempdir()
+    if len(tmp) + len(_RAY_SOCKET_SUFFIX) > _AF_UNIX_MAX:
+        logger.warning(
+            f"Ray temp dir {tmp!r} is too long for Ray's Unix sockets "
+            f"(limit {_AF_UNIX_MAX} bytes incl. ~{len(_RAY_SOCKET_SUFFIX)} for the session path): "
+            "the dashboard and other components fail to start. Set RAY_TMPDIR to a path of at "
+            f"most {_AF_UNIX_MAX - len(_RAY_SOCKET_SUFFIX)} characters.")
+
+
 def start_or_join_ray(*, num_cpus: Optional[int] = None, num_gpus: Optional[int] = None,
                       include_dashboard: bool = False, dashboard_host: str = "127.0.0.1",
                       dashboard_port: Optional[int] = None, metrics_export_port: Optional[int] = None):
@@ -103,9 +121,12 @@ def start_or_join_ray(*, num_cpus: Optional[int] = None, num_gpus: Optional[int]
         kwargs["_metrics_export_port"] = mport
     for var in ("RAY_HEAD_SERVICE_HOST", "RAY_HEAD_SERVICE_PORT"):
         os.environ.pop(var, None)
+    _warn_if_socket_paths_too_long()
     # Starting a private instance can time out on a busy machine (several
     # jobs starting at once, slow shared filesystems): retry a few times.
-    attempts = int(os.environ.get("BHASKERA_RAY_START_ATTEMPTS", "3"))
+    # The dashboard is observability, not training: the last attempt runs
+    # without it rather than failing the job on a dashboard module.
+    attempts = max(1, int(os.environ.get("BHASKERA_RAY_START_ATTEMPTS", "3")))
     for attempt in range(1, attempts + 1):
         try:
             ctx = ray.init(**kwargs)
@@ -114,8 +135,16 @@ def start_or_join_ray(*, num_cpus: Optional[int] = None, num_gpus: Optional[int]
             ray.shutdown()
             if attempt == attempts:
                 raise
-            logger.warning(f"Ray startup failed ({type(e).__name__}: {str(e)[:120]}); "
-                           f"retrying ({attempt}/{attempts - 1})")
+            msg = f"Ray startup failed ({type(e).__name__}: {str(e)[:120]})"
+            if attempt == attempts - 1 and kwargs.get("include_dashboard"):
+                kwargs["include_dashboard"] = False
+                for k in ("dashboard_host", "dashboard_port"):
+                    kwargs.pop(k, None)
+                include_dashboard = False
+                logger.warning(f"{msg}; retrying without the Ray dashboard (training does not "
+                               "need it; see the session's logs/dashboard*.err for the cause)")
+            else:
+                logger.warning(f"{msg}; retrying ({attempt}/{attempts - 1})")
             import time
             time.sleep(5 * attempt)
     os.environ["RAY_ADDRESS"] = ctx.address_info["address"]

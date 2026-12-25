@@ -113,6 +113,21 @@ def _chunked_causal_lm_loss(logits_fn, labels: torch.Tensor, chunk_seq_len: int)
     return (total_loss / total_count.clamp(min=1)).float()
 
 
+def _integer_dtypes(dataset) -> dict:
+    """
+    A dtype for every column the tokenised cache holds. Ray raises KeyError
+    for a column missing from an explicit ``dtypes`` dict, so a fixed list
+    breaks as soon as the cache gains a column (``position_ids`` / ``seq_idx``
+    are written for packing).
+    """
+    cols = ["input_ids", "attention_mask", "labels"]
+    try:
+        cols = list(dataset.schema().names)
+    except Exception:
+        pass
+    return {c: torch.long for c in cols}
+
+
 def run_distributed_validation(
     cfg,
     model,
@@ -168,7 +183,7 @@ def run_distributed_validation(
     loader = (
         val_dataset.iter_torch_batches(
             batch_size=VALIDATION_BATCH_SIZE,
-            dtypes={"input_ids": torch.long, "attention_mask": torch.long, "labels": torch.long},
+            dtypes=_integer_dtypes(val_dataset),
             device=device,
         )
         if hasattr(val_dataset, "iter_torch_batches")

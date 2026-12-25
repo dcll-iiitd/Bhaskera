@@ -53,3 +53,18 @@ def test_shards_are_disjoint_equal_and_cover_the_data(ray_local, n_rows, world, 
     assert set(flat) <= set(range(n_rows))
     assert len(set(batches)) == 1, f"ranks got different batch counts: {batches}"
     assert n_rows - len(flat) <= world * batch - 1   # documented drop bound
+
+
+def test_validation_iterates_caches_with_packing_columns(ray_local):
+    # The validation loader used a fixed dtypes dict; Ray raises KeyError for
+    # any column missing from it, so caches with position_ids crashed it.
+    import torch
+
+    from bhaskera.evaluation.validation import _integer_dtypes
+    row = {k: np.arange(6, dtype=np.int64)
+           for k in ("input_ids", "attention_mask", "labels", "position_ids", "seq_idx")}
+    ds = ray.data.from_items([row] * 4)
+    dtypes = _integer_dtypes(ds)
+    assert set(dtypes) == set(row)
+    batch = next(iter(ds.iter_torch_batches(batch_size=2, dtypes=dtypes)))
+    assert batch["position_ids"].dtype == torch.long

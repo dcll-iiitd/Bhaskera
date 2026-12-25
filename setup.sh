@@ -13,12 +13,14 @@
 #   --cpu             CPU-only install: tests, configs, HF inference
 #   --no-vllm         skip vLLM; inference falls back to HF generate (BHASKERA_NO_VLLM=1)
 #   --no-flash-attn   skip flash-attn; use attn_impl: sdpa      (BHASKERA_NO_FLASH_ATTN=1)
+#   --ssm             also build mamba-ssm + causal-conv1d (Mamba / hybrid
+#                     state-space models need their kernels to train) (BHASKERA_SSM=1)
 #   --dev             also install pytest + ruff
 #   -h, --help        show this help
 # =============================================================================
 set -euo pipefail
 
-usage() { sed -n '3,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
+usage() { sed -n '3,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
 BHASKERA_DEV=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -27,6 +29,7 @@ while [[ $# -gt 0 ]]; do
         --cpu)           BHASKERA_CUDA=cpu; shift ;;
         --no-vllm)       BHASKERA_NO_VLLM=1; shift ;;
         --no-flash-attn) BHASKERA_NO_FLASH_ATTN=1; shift ;;
+        --ssm)           BHASKERA_SSM=1; shift ;;
         --dev)           BHASKERA_DEV=1; shift ;;
         -h|--help)       usage ;;
         *) echo "Unknown option: $1 (see bash setup.sh --help)" >&2; exit 2 ;;
@@ -358,6 +361,20 @@ EXTRAS="wandb,mlflow"
 [[ "$BHASKERA_DEV" == "1" ]] && EXTRAS="$EXTRAS,dev"
 uv pip install -e "$SCRIPT_DIR[$EXTRAS]" --quiet
 
+# torch's extension builder refuses an nvcc whose CUDA major version differs
+# from torch's; used by the flash-attn and --ssm builds below.
+TORCH_CUDA=$(python -c "import torch; print(torch.version.cuda or '')")
+match_cuda_home() {
+    local want="${TORCH_CUDA%%.*}" best="" best_minor=-1 c v
+    for c in "${CUDA_HOME:-}" "$(dirname "$(dirname "$(command -v nvcc 2>/dev/null || echo /x/x)")")" /usr/local/cuda /usr/local/cuda-*; do
+        [[ -x "$c/bin/nvcc" ]] || continue
+        v=$("$c/bin/nvcc" --version | grep -oP 'release \K[0-9]+\.[0-9]+' | head -1)
+        [[ "${v%%.*}" == "$want" ]] || continue
+        if (( ${v#*.} > best_minor )); then best="$c"; best_minor=${v#*.}; fi
+    done
+    echo "$best"
+}
+
 # ── install flash-attn (GPU only, post-torch, out-of-band) ──────────────────
 # flash-attn ships a CUDA extension whose setup.py imports torch at build
 # time. PEP-517 build isolation hides the torch we just installed, so we
@@ -390,17 +407,6 @@ elif [[ "$CUDA_VER" != "cpu" ]]; then
     # differs from the one torch was built with (vLLM may pull e.g. a cu13x
     # torch while /usr/local/cuda still points at 12.x). Find a matching
     # toolkit among CUDA_HOME, nvcc on PATH and /usr/local/cuda-*.
-    TORCH_CUDA=$(python -c "import torch; print(torch.version.cuda or '')")
-    match_cuda_home() {
-        local want="${TORCH_CUDA%%.*}" best="" best_minor=-1 c v
-        for c in "${CUDA_HOME:-}" "$(dirname "$(dirname "$(command -v nvcc 2>/dev/null || echo /x/x)")")" /usr/local/cuda /usr/local/cuda-*; do
-            [[ -x "$c/bin/nvcc" ]] || continue
-            v=$("$c/bin/nvcc" --version | grep -oP 'release \K[0-9]+\.[0-9]+' | head -1)
-            [[ "${v%%.*}" == "$want" ]] || continue
-            if (( ${v#*.} > best_minor )); then best="$c"; best_minor=${v#*.}; fi
-        done
-        echo "$best"
-    }
     FA_CUDA_HOME=$(match_cuda_home)
     if [[ -n "$FA_CUDA_HOME" ]]; then
         export CUDA_HOME="$FA_CUDA_HOME" PATH="$FA_CUDA_HOME/bin:$PATH"
@@ -455,6 +461,55 @@ elif [[ "$CUDA_VER" != "cpu" ]]; then
     fi
 else
     info "Skipping flash-attn (CPU-only setup — nothing to build against)"
+fi
+
+# ── state-space kernels (opt-in: --ssm) ─────────────────────────────────────
+# mamba-ssm / causal-conv1d: without them, remote-code Mamba layers fall back
+# to slow reference paths that often cannot be trained. Same recipe as
+# flash-attn: wheel cache, else the default install, else the sdist built with
+# -std=c++20 (newer torch headers need it) for this GPU's architecture only.
+if [[ "${BHASKERA_SSM:-0}" == "1" && "$CUDA_VER" == "cpu" ]]; then
+    warn "--ssm needs a CUDA install — skipped"
+elif [[ "${BHASKERA_SSM:-0}" == "1" ]]; then
+    echo ""
+    info "Installing state-space kernels (causal-conv1d, mamba-ssm)..."
+    uv pip install setuptools packaging ninja wheel --quiet
+    export MAX_JOBS="${MAX_JOBS:-4}"
+    [[ -z "${FA_CUDA_HOME:-}" ]] && FA_CUDA_HOME=$(match_cuda_home)
+    [[ -n "${FA_CUDA_HOME:-}" ]] && export CUDA_HOME="$FA_CUDA_HOME" PATH="$FA_CUDA_HOME/bin:$PATH"
+    TORCH_TAG_FULL=$(python -c "import torch; print(torch.__version__)")
+    WHEEL_CACHE="${BHASKERA_WHEEL_CACHE:-$HOME/.cache/bhaskera/wheels}/torch-$TORCH_TAG_FULL"
+    build_cxx20() {   # $1 = PyPI name, $2 = wheel file prefix, $3 = FORCE_BUILD variable
+        [[ -n "${FA_CUDA_HOME:-}" ]] || { warn "no CUDA toolkit matching torch — cannot compile $1"; return 1; }
+        local work arch url src
+        work=$(mktemp -d)
+        arch=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1)
+        url=$(python -c "import json,sys,urllib.request as u; d=json.load(u.urlopen('https://pypi.org/pypi/'+sys.argv[1]+'/json')); print([x['url'] for x in d['urls'] if x['packagetype']=='sdist'][0])" "$1") || return 1
+        curl -sL -o "$work/src.tar.gz" "$url" && tar xzf "$work/src.tar.gz" -C "$work" || return 1
+        src=$(ls -d "$work"/*/ | head -1)
+        sed -i 's/std=c++17/std=c++20/g' "$src/setup.py"
+        mkdir -p "$WHEEL_CACHE"
+        info "Compiling $1 for compute capability ${arch:-9.0} (MAX_JOBS=$MAX_JOBS)..."
+        env "$3=TRUE" TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-${arch:-9.0}}" \
+            uv build --wheel --no-build-isolation -q -o "$WHEEL_CACHE" "$src" || return 1
+        uv pip install --no-deps "$WHEEL_CACHE/$2"-*.whl --quiet
+    }
+    install_ssm_pkg() {   # $1 = PyPI name, $2 = wheel prefix, $3 = FORCE_BUILD variable
+        if ls "$WHEEL_CACHE/$2"-*.whl &>/dev/null; then
+            info "Using cached $1 wheel from $WHEEL_CACHE"
+            uv pip install --no-deps "$WHEEL_CACHE/$2"-*.whl --quiet && return 0
+        fi
+        { [[ -n "${FA_CUDA_HOME:-}" ]] && uv pip install "$1" --no-build-isolation --no-deps --quiet; } \
+            || build_cxx20 "$1" "$2" "$3"
+    }
+    if install_ssm_pkg causal-conv1d causal_conv1d CAUSAL_CONV1D_FORCE_BUILD \
+       && install_ssm_pkg mamba-ssm mamba_ssm MAMBA_FORCE_BUILD \
+       && python -c "import torch, causal_conv1d_cuda, selective_scan_cuda" 2>/dev/null; then
+        ok "mamba-ssm + causal-conv1d installed"
+    else
+        warn "state-space kernels not installed — Mamba / hybrid models will not train efficiently"
+        warn "  (or at all). Retry on a GPU node with a CUDA toolkit matching torch: bash setup.sh --ssm"
+    fi
 fi
 
 # ── smoke test ───────────────────────────────────────────────────────────────

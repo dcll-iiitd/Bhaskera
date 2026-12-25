@@ -7,11 +7,12 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import sys
 
 import ray
 import ray.data
 from ray.train import ScalingConfig, RunConfig, CheckpointConfig
-from ray.train.torch import TorchTrainer
+from ray.train.torch import TorchConfig, TorchTrainer
 
 from bhaskera.config import load_config
 from bhaskera.data import build_ray_dataset
@@ -82,9 +83,15 @@ def main() -> None:
         f"Allocating {cpus_per_worker} CPUs per GPU training worker."
     )
 
+    # FSDP2 CPU offload keeps sharded gradients on the CPU; the gradient-norm
+    # reduction (and any other collective on them) then needs a CPU backend
+    # next to NCCL in the same process group.
+    dist_cfg = cfg.training.distributed
+    cpu_collectives = (str(dist_cfg.strategy).lower() == "fsdp" and bool(dist_cfg.fsdp.cpu_offload))
     trainer = TorchTrainer(
         train_loop_per_worker=worker_fn,
         train_loop_config=cfg.as_dict(),
+        torch_config=TorchConfig(backend="cpu:gloo,cuda:nccl") if cpu_collectives else None,
         datasets=datasets_dict,
         scaling_config=ScalingConfig(
             num_workers=num_workers,
@@ -96,14 +103,32 @@ def main() -> None:
         ),
         run_config=RunConfig(
             name=cfg.logging.run_name,
-            storage_path=os.path.abspath(args.storage_path or cfg.checkpoint.save_dir),
-            checkpoint_config=CheckpointConfig(num_to_keep=cfg.checkpoint.keep_last_n),
+            storage_path=_storage_path(args.storage_path or cfg.checkpoint.save_dir),
+            checkpoint_config=CheckpointConfig(num_to_keep=ray_num_to_keep(cfg.checkpoint.keep_last_n)),
             failure_config=ray.train.FailureConfig(max_failures=args.max_failures),
         ),
     )
 
     result = trainer.fit()
+    from bhaskera.trainer.stop import EXIT_STOPPED, read_stopped_marker
+    stopped = read_stopped_marker(cfg.checkpoint.save_dir)
+    if stopped is not None:
+        logger.warning(f"Training stopped early at step {stopped.get('step')} on request "
+                       f"(checkpointed={stopped.get('checkpointed')}); rerun the same command "
+                       f"to resume. Exit code {EXIT_STOPPED}.")
+        sys.exit(EXIT_STOPPED)
     logger.info(f"Training finished | best checkpoint: {result.best_checkpoints}")
+
+
+def ray_num_to_keep(keep_last_n: int):
+    """checkpoint.keep_last_n -> Ray's num_to_keep: 0 means "keep all", which Ray spells None
+    (it rejects 0 — bhaskera-train failed at start-up with keep_last_n: 0)."""
+    return int(keep_last_n) or None
+
+
+def _storage_path(path: str) -> str:
+    """Local paths are made absolute; URIs (s3://, gs://, ...) go to Ray Train unchanged."""
+    return path if "://" in path else os.path.abspath(path)
 
 
 def _init_ray(monitoring) -> None:

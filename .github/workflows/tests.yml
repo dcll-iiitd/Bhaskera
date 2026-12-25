@@ -4,10 +4,14 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
   cpu-tests:
@@ -27,7 +31,32 @@ jobs:
           uv venv
           uv pip install torch --index-url https://download.pytorch.org/whl/cpu
           uv pip install -e ".[dev,mlflow]"
-      - name: Lint (pyflakes rules)
-        run: uv run ruff check --select F src/
+      - name: Lint (rules in pyproject.toml)
+        run: uv run ruff check src/
       - name: Tests
         run: uv run pytest src/bhaskera/tests src/bhaskera/inference/tests -q
+
+  package:
+    # The released artifact, not the source tree: build sdist + wheel, install
+    # the wheel into a clean environment and run every console script.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - name: Build
+        run: uv build --out-dir dist
+      - name: Install the wheel into a clean venv
+        run: |
+          uv venv /tmp/wheel-env
+          uv pip install --python /tmp/wheel-env/bin/python torch --index-url https://download.pytorch.org/whl/cpu
+          uv pip install --python /tmp/wheel-env/bin/python dist/*.whl
+      - name: Console scripts start
+        working-directory: /tmp
+        run: |
+          for c in bhaskera-train bhaskera-tokenize bhaskera-infer bhaskera-diag bhaskera-export bhaskera-dashboard; do
+            /tmp/wheel-env/bin/$c --help > /dev/null
+          done
+          /tmp/wheel-env/bin/python -c "import bhaskera, bhaskera.trainer, bhaskera.models, bhaskera.serving; print(bhaskera.__version__)"

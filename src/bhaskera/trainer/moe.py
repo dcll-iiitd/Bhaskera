@@ -253,7 +253,13 @@ def _load_balancing_loss_from_logits(
                     continue
                 n_experts = profile.num_experts or int(idx.max().item()) + 1
                 idx = idx.to(logits.device).long()
-                weights = torch.softmax(logits, dim=-1)                       # (T, k) grad
+                # Gate weights the router already turned into probabilities
+                # (sigmoid / normalised, all >= 0) are renormalised; raw
+                # scores that can be negative are logits → softmax.
+                if bool((logits.detach() >= 0).all()):
+                    weights = logits / logits.sum(dim=-1, keepdim=True).clamp_min(1e-20)
+                else:
+                    weights = torch.softmax(logits, dim=-1)                   # (T, k) grad
                 P = torch.zeros(logits.shape[0], n_experts, dtype=weights.dtype,
                                 device=weights.device).scatter_add(1, idx, weights)
                 f = torch.zeros(n_experts, dtype=weights.dtype, device=weights.device)
@@ -407,14 +413,30 @@ class RouterLogitsCollector:
         ]
         logits = next((t for t in cands if t.is_floating_point() and t.dim() >= 2
                        and (E == 0 or t.shape[-1] == E)), None)
+        idx = None
         if logits is None:
-            return
+            # Top-k-only routers return (ids, weights) for the experts they
+            # chose and no full logits (sigmoid routers with a correction
+            # bias, group-limited top-k). Keep the weights only when ids of
+            # the same shape come with them — the loss needs both.
+            ints = [t for t in cands if not t.is_floating_point() and t.dim() >= 1 and t.numel()]
+            for w in (t for t in cands if t.is_floating_point() and t.dim() >= 1 and t.numel()):
+                idx = next((t for t in ints if t.shape == w.shape), None)
+                if idx is not None and w.shape[-1] < max(E, 2):
+                    logits = w if w.dim() >= 2 else w.unsqueeze(-1)
+                    idx = idx if idx.dim() >= 2 else idx.unsqueeze(-1)
+                    break
+                idx = None
+            if logits is None:
+                return
         rows = logits.reshape(-1, logits.shape[-1]).shape[0]
         # Routers that return the experts they chose (tuple outputs): keep the
         # ids so the load-balancing loss counts real dispatch.
-        idx = next((t for t in cands if not t.is_floating_point() and t.dim() >= 1
-                    and t.numel() and t.numel() % rows == 0 and t.numel() // rows <= max(E, 1)
-                    and t.numel() // rows >= 1), None)
+        if idx is None:
+            idx = next((t for t in cands if not t.is_floating_point() and t.dim() >= 1
+                        and t.numel() and t.numel() % rows == 0
+                        and t.numel() // rows <= max(E, 1)
+                        and t.numel() // rows >= 1), None)
         self.logits.append(logits.reshape(-1, logits.shape[-1]))
         self.indices.append(None if idx is None else idx.reshape(rows, -1).detach())
 

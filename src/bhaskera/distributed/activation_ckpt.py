@@ -60,7 +60,8 @@ def _apply_composable(model, profile, decoder_cls, composable_checkpoint):
             if isinstance(module, decoder_cls):
                 composable_checkpoint(module)
                 count += 1
-        logger.info(f"AC (composable): applied to {count} {decoder_cls.__name__} layers")
+        from bhaskera.introspect import layer_cls_name
+        logger.info(f"AC (composable): applied to {count} {layer_cls_name(decoder_cls)} layers")
         return
 
     if profile.is_moe and profile.expert_modules:
@@ -79,7 +80,8 @@ def _apply_legacy(model, profile, decoder_cls, apply_fn, checkpoint_wrapper, Che
 
     if decoder_cls is not None:
         check_fn = lambda m: isinstance(m, decoder_cls)
-        label = decoder_cls.__name__
+        from bhaskera.introspect import layer_cls_name
+        label = layer_cls_name(decoder_cls)
     elif profile.is_moe and profile.expert_modules:
         check_fn = lambda m: isinstance(m, profile.expert_module_cls)
         label = profile.expert_module_cls.__name__

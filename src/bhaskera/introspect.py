@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Union, Optional
 
 import torch
 import torch.nn as nn
@@ -51,7 +51,9 @@ class ModelProfile:
     experts_per_token: int = 0
 
     # Layer classes (resolved types, not strings)
-    decoder_layer_cls: Optional[type] = None
+    # One class, or a tuple of classes for hybrid stacks (e.g. Mamba +
+    # attention + MoE layers in one container). Use with isinstance().
+    decoder_layer_cls: Optional[Union[type, tuple]] = None
     expert_module_cls: Optional[type] = None
 
     # Actual module references for FSDP per-expert sharding
@@ -215,11 +217,33 @@ _LAYER_CONTAINER_ATTRS = [
 ]
 
 
-def _find_decoder_layer_cls(model: nn.Module, expected_count: int) -> Optional[type]:
+def layer_cls_name(cls) -> str:
+    """Printable name of a decoder-layer class or tuple of classes."""
+    if cls is None:
+        return "None"
+    if isinstance(cls, tuple):
+        return "/".join(c.__name__ for c in cls)
+    return cls.__name__
+
+
+def _distinct_classes(children) -> tuple:
+    seen: list[type] = []
+    for c in children:
+        if type(c) not in seen:
+            seen.append(type(c))
+    return tuple(seen)
+
+
+def _find_decoder_layer_cls(model: nn.Module, expected_count: int):
     """
     Find the decoder layer class by locating the container that holds
     exactly `expected_count` children of the same type.
     Tries known attribute paths first, then brute-force walks.
+
+    Hybrid stacks (layers of several classes in one container, e.g. Mamba,
+    attention and MoE layers) are recognised when the container holds
+    exactly ``expected_count`` children: every child is a decoder layer and
+    a tuple of their classes is returned.
     """
     # Fast path: try common attribute paths
     for attr_path in _LAYER_CONTAINER_ATTRS:
@@ -255,6 +279,28 @@ def _find_decoder_layer_cls(model: nn.Module, expected_count: int) -> Optional[t
                             f"({len(children)} layers via brute-force)"
                         )
                         return cls
+
+    # Hybrid stacks: a ModuleList with exactly num_hidden_layers children
+    # of more than one class (known paths first, then any ModuleList).
+    if expected_count > 0:
+        candidates = []
+        for attr_path in _LAYER_CONTAINER_ATTRS:
+            container = model
+            for attr in attr_path:
+                container = getattr(container, attr, None)
+                if container is None:
+                    break
+            if isinstance(container, nn.ModuleList):
+                candidates.append(container)
+        candidates += [m for _, m in model.named_modules() if isinstance(m, nn.ModuleList)]
+        for container in candidates:
+            children = list(container.children())
+            if len(children) == expected_count:
+                classes = _distinct_classes(children)
+                if len(classes) > 1:
+                    logger.info(f"Decoder layers: hybrid stack of {len(children)} layers "
+                                f"({layer_cls_name(classes)})")
+                    return classes
 
     logger.warning("Could not auto-detect decoder layer class")
     return None
@@ -454,13 +500,13 @@ def _find_lora_targets(
     if decoder_cls is None:
         return []
 
-    # Grab one decoder layer instance
-    sample_layer = None
+    # One layer of each decoder-layer class (hybrid stacks have several).
+    wanted = decoder_cls if isinstance(decoder_cls, tuple) else (decoder_cls,)
+    samples: dict = {}
     for module in model.modules():
-        if isinstance(module, decoder_cls):
-            sample_layer = module
-            break
-    if sample_layer is None:
+        if type(module) in wanted and type(module) not in samples:
+            samples[type(module)] = module
+    if not samples:
         return []
 
     # Build set of leaf names that are routers (precise structural list
@@ -471,7 +517,7 @@ def _find_lora_targets(
             router_leaf_names.add(rn.split(".")[-1])
 
     targets: set[str] = set()
-    for name, mod in sample_layer.named_modules():
+    for name, mod in (item for layer in samples.values() for item in layer.named_modules()):
         if not isinstance(mod, nn.Linear):
             continue
         short_name = name.split(".")[-1]
@@ -531,7 +577,7 @@ def _log_profile(profile: ModelProfile) -> None:
         f"  num_experts      = {profile.num_experts}",
         f"  shared_experts   = {profile.num_shared_experts}",
         f"  experts_per_tok  = {profile.experts_per_token}",
-        f"  decoder_cls      = {profile.decoder_layer_cls.__name__ if profile.decoder_layer_cls else 'None'}",
+        f"  decoder_cls      = {layer_cls_name(profile.decoder_layer_cls)}",
         f"  expert_cls       = {profile.expert_module_cls.__name__ if profile.expert_module_cls else 'None'}",
         f"  expert_modules   = {len(profile.expert_modules)}",
         f"  router_modules   = {len(profile.router_module_names)}",

@@ -82,14 +82,15 @@ training:
   distributed:
     strategy: fsdp                      # fsdp (FSDP2) | ddp
     fsdp:
-      sharding_strategy: FULL_SHARD         # FULL_SHARD | SHARD_GRAD_OP (anything else is rejected)
+      sharding_strategy: FULL_SHARD         # FULL_SHARD (ZeRO-3) | SHARD_GRAD_OP (ZeRO-2) | HYBRID_SHARD | HYBRID_SHARD_ZERO2
       transformer_layer_cls: []         # empty = decoder layer class found structurally
       param_dtype: bfloat16
       reduce_dtype: float32                 # gradient reduction dtype (what all benchmarks used); auto = float32 for MoE, param_dtype otherwise
       buffer_dtype: bfloat16
       activation_checkpointing: true    # one checkpoint per decoder layer
-      shard_experts_individually: false # MoE: one FSDP unit per expert (rarely useful)
-      cpu_offload: false                    # not implemented: true is rejected
+      shard_experts_individually: false # refused when per-expert loops remain (ranks would all-gather different experts)
+      cpu_offload: false                    # params, grads and optimizer state in host memory (fits larger models; slower)
+      hybrid_shard_size: 0                  # HYBRID_*: shard within groups of this many GPUs, replicate across (0 = GPUs per node)
     ddp:
       find_unused_parameters: false     # forced true for MoE models with native experts
       gradient_as_bucket_view: true

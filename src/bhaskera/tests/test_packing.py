@@ -76,3 +76,36 @@ def test_probe_detects_supported_and_leaky_models():
     # honours position resets only: the kwargs probe passes too (kwargs are ignored)
     assert verify_packed_attention(_ToyLM("posids"), dev) in ("kwargs", "position_ids")
     assert verify_packed_attention(_ToyLM("leaky"), dev) is None
+
+
+class _MaskOnlyLM(torch.nn.Module):
+    """Tokens interact only through attention under the given 4-D mask (optionally + a running sum)."""
+
+    def __init__(self, ssm: bool):
+        super().__init__()
+        torch.manual_seed(0)
+        self.emb, self.ssm = torch.nn.Embedding(1100, 8), ssm
+        self.q, self.k, self.head = (torch.nn.Linear(8, 8), torch.nn.Linear(8, 8),
+                                     torch.nn.Linear(8, 1100))
+
+    def get_input_embeddings(self):
+        return self.emb
+
+    def forward(self, input_ids, attention_mask=None, position_ids=None, use_cache=False, **_):
+        import types as _t
+        h = self.emb(input_ids)
+        if self.ssm:                              # state carried token to token, ignoring the mask
+            h = h + 0.1 * torch.cumsum(h, dim=1)
+        att = (self.q(h) @ self.k(h).transpose(1, 2)).unsqueeze(1) + attention_mask
+        h = (att.softmax(-1).squeeze(1)) @ h
+        return _t.SimpleNamespace(logits=self.head(h))
+
+
+def test_mask4d_probe_accepts_attention_only_models():
+    from bhaskera.trainer.packing import verify_mask4d_isolation
+    assert verify_mask4d_isolation(_MaskOnlyLM(ssm=False), torch.device("cpu"), torch.float32)
+
+
+def test_mask4d_probe_rejects_models_that_mix_tokens_outside_attention():
+    from bhaskera.trainer.packing import verify_mask4d_isolation
+    assert not verify_mask4d_isolation(_MaskOnlyLM(ssm=True), torch.device("cpu"), torch.float32)

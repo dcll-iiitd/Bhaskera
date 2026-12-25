@@ -15,6 +15,7 @@ import torch
 
 from bhaskera.config import Config
 from bhaskera.distributed import wrap_model
+from bhaskera.introspect import layer_cls_name
 from bhaskera.models import build_model
 from bhaskera.trainer import train
 from bhaskera.utils import build_logger
@@ -37,7 +38,10 @@ def worker_fn(cfg_dict: dict) -> None:
     torch.cuda.set_device(local_rank)
     device = torch.device(f"cuda:{local_rank}")
 
-    _seed_everything(cfg.training.seed, rank, cfg.training.deterministic)
+    # Same seed on every rank while the model is built: freshly initialised weights (LoRA, new
+    # heads) must be identical everywhere — FSDP2 shards each rank's own copy (see
+    # distributed.fsdp.replicate_trainable_from_rank0). Per-rank streams start after wrapping.
+    _seed_everything(cfg.training.seed, 0, cfg.training.deterministic)
 
     logger.info(f"[rank {rank}/{world_size}] GPU {local_rank} ready")
 
@@ -59,13 +63,14 @@ def worker_fn(cfg_dict: dict) -> None:
     if rank == 0:
         logger.info(
             f"Model profile: moe={profile.is_moe} | "
-            f"decoder={profile.decoder_layer_cls.__name__ if profile.decoder_layer_cls else 'None'} | "
+            f"decoder={layer_cls_name(profile.decoder_layer_cls)} | "
             f"experts={len(profile.expert_modules)} | "
             f"dtype={profile.model_dtype} | "
             f"has_aux_loss={profile.has_aux_loss}"
         )
 
     model = wrap_model(model, cfg, local_rank, profile)
+    _seed_everything(cfg.training.seed, rank, cfg.training.deterministic)   # dropout etc. per rank
 
     tracker = build_logger(cfg, rank=rank, world_size=world_size)
 
